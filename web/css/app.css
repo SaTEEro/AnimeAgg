@@ -676,6 +676,57 @@ body.is-fullscreen .embed-frame {
     border-radius: 0;
 }
 
+/* ----------------------------- Версия и обновления ----------------------------- */
+
+.app-version {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    color: var(--text-faint);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    white-space: nowrap;
+    transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease);
+}
+
+.app-version:hover {
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--border);
+}
+
+.app-version.has-update {
+    color: var(--ok);
+    border-color: rgba(52, 211, 153, 0.32);
+    background: rgba(52, 211, 153, 0.08);
+}
+
+.update-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    color: #052e22;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+    background: linear-gradient(120deg, #34d399, #22d3ee);
+    box-shadow: 0 6px 18px -10px rgba(52, 211, 153, 0.8);
+}
+
+.update-btn:hover {
+    filter: brightness(1.06);
+}
+
+.update-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+    filter: none;
+}
+
 /* ----------------------------- Кнопки окна ----------------------------- */
 
 .window-controls {

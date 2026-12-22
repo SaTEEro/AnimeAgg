@@ -1003,6 +1003,55 @@
         el.winMinBtn.addEventListener('click', () => Bridge.send('window.minimize'));
         el.winMaxBtn.addEventListener('click', () => Bridge.send('window.toggleMaximize'));
         el.winCloseBtn.addEventListener('click', () => Bridge.send('window.close'));
+
+        if (el.appVersion) {
+            el.appVersion.addEventListener('click', () => {
+                if (el.updateBtn && !el.updateBtn.hidden) {
+                    el.updateBtn.click();
+                    return;
+                }
+
+                Bridge.send('update.check');
+            });
+        }
+
+        if (el.updateBtn) {
+            el.updateBtn.addEventListener('click', () => {
+                el.updateBtn.disabled = true;
+                el.updateBtn.textContent = 'Обновляем…';
+                Bridge.send('update.apply');
+
+                setTimeout(() => {
+                    if (el.updateBtn && !el.updateBtn.hidden) {
+                        el.updateBtn.disabled = false;
+                        el.updateBtn.textContent = 'Обновить ещё раз';
+                    }
+                }, 6000);
+            });
+        }
+    }
+
+    function applyUpdateInfo(message) {
+        if (!el.appVersion) {
+            return;
+        }
+
+        const current = message.current || '1.0.0';
+        const canUpdate = !!message.canUpdate && !!message.available;
+
+        el.appVersion.textContent = 'v' + current;
+        el.appVersion.classList.toggle('has-update', canUpdate);
+        el.appVersion.title = canUpdate
+            ? 'Доступна версия v' + message.available + ' — нажмите, чтобы обновить'
+            : (message.reason || 'Проверить обновления');
+
+        if (el.updateBtn) {
+            el.updateBtn.hidden = !canUpdate;
+            if (canUpdate) {
+                el.updateBtn.disabled = false;
+                el.updateBtn.textContent = 'Обновить до v' + message.available;
+            }
+        }
     }
 
     function bindBridge() {
@@ -1010,10 +1059,17 @@
             state.sources = message.sources || [];
             state.sections = message.sections || [];
             state.activeSectionId = message.defaultSectionId || (state.sections[0] ? state.sections[0].id : null);
+            if (el.appVersion) {
+                el.appVersion.textContent = 'v' + (message.version || '1.0.0');
+                el.appVersion.title = 'Версия ' + (message.version || '1.0.0') + ' — проверить обновления';
+            }
+
             renderSourceSelect();
             renderTabs();
             applyRoute();
         });
+
+        Bridge.on('update.info', (message) => applyUpdateInfo(message));
 
         Bridge.on('catalog.start', (message) => {
             if (message.sectionId !== state.activeSectionId) {
@@ -1228,6 +1284,8 @@
         el.winMinBtn = document.getElementById('winMinBtn');
         el.winMaxBtn = document.getElementById('winMaxBtn');
         el.winCloseBtn = document.getElementById('winCloseBtn');
+        el.appVersion = document.getElementById('appVersion');
+        el.updateBtn = document.getElementById('updateBtn');
 
         PlayerView.init({
             onBack: () => navigate('#/'),

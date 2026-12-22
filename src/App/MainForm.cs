@@ -50,6 +50,8 @@ namespace AnimeAgg.App
         private CancellationTokenSource _searchCts;
         private PlayerSession _session;
         private bool _webReady;
+        private bool _updateChecking;
+        private bool _updateNotified;
         private bool _sectionFinished;
         private bool _firstPageRendered;
         private bool _isFullscreen;
@@ -547,6 +549,8 @@ namespace AnimeAgg.App
                         _webReady = true;
                         SendConfig();
                         SendWindowState();
+                        NotifyUpdateErrorIfAny();
+                        _ = CheckUpdatesAsync(false);
                         _catalog.LoadSection(_catalog.DefaultSectionId, false);
                         break;
 
@@ -615,6 +619,22 @@ namespace AnimeAgg.App
                         _media.Drop(JsonUtil.GetString(message, "id"));
                         break;
 
+                    case "update.check":
+                        _ = CheckUpdatesAsync(true);
+                        break;
+
+                    case "update.apply":
+                        if (GitUpdater.StartUpdate(out var updateError))
+                        {
+                            Close();
+                        }
+                        else
+                        {
+                            SendToast("error", updateError);
+                        }
+
+                        break;
+
                     case "app.openExternal":
                         OpenExternal(JsonUtil.GetString(message, "url"));
                         break;
@@ -655,8 +675,69 @@ namespace AnimeAgg.App
                 { "sources", sources },
                 { "sections", sections },
                 { "defaultSectionId", _catalog.DefaultSectionId },
-                { "version", "1.0.0" }
+                { "version", AppInfo.Version }
             });
+        }
+
+        private async Task CheckUpdatesAsync(bool manual)
+        {
+            if (_updateChecking)
+            {
+                return;
+            }
+
+            _updateChecking = true;
+            try
+            {
+                if (manual)
+                {
+                    SendToast("info", "Проверяем обновления…");
+                }
+
+                var info = await Task
+                    .Run(() => GitUpdater.CheckAsync(AppInfo.Version, CancellationToken.None))
+                    .ConfigureAwait(true);
+
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "update.info" },
+                    { "current", info.Current ?? AppInfo.Version },
+                    { "available", info.Available ?? string.Empty },
+                    { "canUpdate", info.CanUpdate },
+                    { "reason", info.Reason ?? string.Empty }
+                });
+
+                if (info.CanUpdate && !_updateNotified)
+                {
+                    _updateNotified = true;
+                    SendToast("info", "Доступна новая версия " + info.Available + ".");
+                }
+                else if (manual && !info.CanUpdate)
+                {
+                    SendToast("info", info.Reason ?? "Установлена последняя версия.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[update] " + ex);
+                if (manual)
+                {
+                    SendToast("error", "Не удалось проверить обновления: " + ex.Message);
+                }
+            }
+            finally
+            {
+                _updateChecking = false;
+            }
+        }
+
+        private void NotifyUpdateErrorIfAny()
+        {
+            var error = GitUpdater.TakeError();
+            if (!string.IsNullOrEmpty(error))
+            {
+                SendToast("error", "Не удалось обновить: " + error);
+            }
         }
 
         private async Task OpenPlayerAsync(Dictionary<string, object> message)
