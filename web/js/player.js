@@ -1,0 +1,1282 @@
+/* =========================================================
+   Плеер: свой UI поверх HTML5 video + встроенный плеер источника.
+   Запоминает позицию просмотра (по тайтлу/сезону/серии).
+   ========================================================= */
+
+(function () {
+    'use strict';
+
+    const ICONS = {
+        play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.14v13.72L19 12 8 5.14Z"/></svg>',
+        pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 5h4v14h-4V5Zm7 0h4v14h-4V5Z"/></svg>',
+        prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2v14H6V5Zm12 .5v13L9.5 12 18 5.5Z"/></svg>',
+        next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5h2v14h-2V5ZM6 5.5 14.5 12 6 18.5v-13Z"/></svg>',
+        volumeHigh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h3l4-3.5v13L7 15H4V9Zm11.5-1.2a5 5 0 0 1 0 8.4l-1.1-1.6a3 3 0 0 0 0-5.2l1.1-1.6Zm2.4-2.6a8 8 0 0 1 0 13.6l-1.2-1.7a6 6 0 0 0 0-10.2l1.2-1.7Z"/></svg>',
+        volumeMute: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h3l4-3.5v13L7 15H4V9Zm11.3-.8 1.2 1.2-2.1 2.1 2.1 2.1-1.2 1.2-2.1-2.1-2.1 2.1-1.2-1.2 2.1-2.1-2.1-2.1 1.2-1.2 2.1 2.1 2.1-2.1Z"/></svg>',
+        fullscreen: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6v2H6v4H4V4Zm10 0h6v6h-2V6h-4V4ZM4 14h2v4h4v2H4v-6Zm14 0h2v6h-6v-2h4v-4Z"/></svg>',
+        bookmark: '<svg viewBox="0 0 24 24" class="bm-outline" aria-hidden="true"><path d="M6.4 3.6c0-.9.7-1.6 1.6-1.6h8c.9 0 1.6.7 1.6 1.6v17.1l-5.6-3.6-5.6 3.6V3.6Z"/></svg>' +
+            '<svg viewBox="0 0 24 24" class="bm-fill" aria-hidden="true"><path d="M6.4 3.6c0-.9.7-1.6 1.6-1.6h8c.9 0 1.6.7 1.6 1.6v17.1l-5.6-3.6-5.6 3.6V3.6Z"/></svg>',
+        pip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v10h-8v4H3V5Zm2 2v10h6v-4h8V7H5Z"/></svg>'
+    };
+
+    const STORAGE_VOICE = 'animeagg.voice';
+    const STORAGE_QUALITY = 'animeagg.quality';
+    const STORAGE_VOLUME = 'animeagg.volume';
+    const STORAGE_PROGRESS = 'animeagg.progress:';
+
+    let options = { onBack: function () {}, onSourceChange: function () {} };
+    let el = null;
+    let info = null;
+    let request = null;
+    let qualities = [];
+    let currentVkId = null;
+    let currentSeason = 1;
+    let currentEpisode = 1;
+    let hideTimer = 0;
+    let pendingTime = 0;
+    let pendingResume = null;
+    let lastSave = 0;
+    let hls = null;
+    let currentQuality = null;
+    let pendingAutoplay = true;
+    let cacheId = '';
+    let lastRemoteUrl = '';
+    let playingLocal = false;
+
+    function getPreferredVoice() {
+        try {
+            return localStorage.getItem(STORAGE_VOICE) || '';
+        } catch (error) {
+            return '';
+        }
+    }
+
+    function setPreferredVoice(value) {
+        try {
+            localStorage.setItem(STORAGE_VOICE, value || '');
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    function getPreferredQuality() {
+        try {
+            return Number(localStorage.getItem(STORAGE_QUALITY) || 0) || 0;
+        } catch (error) {
+            return 0;
+        }
+    }
+
+    function setPreferredQuality(height) {
+        try {
+            localStorage.setItem(STORAGE_QUALITY, String(height || 0));
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    function formatTime(value) {
+        if (!Number.isFinite(value) || value < 0) {
+            value = 0;
+        }
+
+        const total = Math.floor(value);
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const seconds = total % 60;
+        const pad = (n) => String(n).padStart(2, '0');
+
+        return hours > 0 ? hours + ':' + pad(minutes) + ':' + pad(seconds) : minutes + ':' + pad(seconds);
+    }
+
+    function setRangeFill(input, ratio) {
+        const percent = Math.max(0, Math.min(1, ratio || 0)) * 100;
+        input.style.setProperty('--fill', percent + '%');
+    }
+
+    function clearSelect(select) {
+        while (select.firstChild) {
+            select.removeChild(select.firstChild);
+        }
+    }
+
+    function fillSelect(select, entries, selectedValue, labelKey, valueKey) {
+        clearSelect(select);
+        entries.forEach((entry) => {
+            const option = document.createElement('option');
+            option.value = String(entry[valueKey]);
+            option.textContent = entry[labelKey];
+            option.selected = String(entry[valueKey]) === String(selectedValue);
+            select.appendChild(option);
+        });
+    }
+
+    function showSpinner(visible) {
+        el.spinner.hidden = !visible;
+    }
+
+    function hideError() {
+        el.stageError.hidden = true;
+    }
+
+    function showError(message) {
+        el.stageErrorText.textContent = message || 'Неизвестная ошибка';
+        el.stageError.hidden = false;
+        showSpinner(false);
+    }
+
+    // Сообщаем приложению, что источник открылся успешно.
+    function notifyReady() {
+        if (request && typeof options.onSourceReady === 'function') {
+            options.onSourceReady(request.sourceId, request.detailUrl || (info && info.siteUrl) || '');
+        }
+    }
+
+    // Сообщаем приложению, что источник не смог отдать видео.
+    function notifyFailure(message) {
+        if (request && typeof options.onSourceFailed === 'function') {
+            options.onSourceFailed(request.sourceId, message || '');
+        }
+    }
+
+    function isEmbedMode() {
+        return document.body.classList.contains('is-embed');
+    }
+
+    /* ------------------------- Закладки ------------------------- */
+
+    function bookmarkId() {
+        if (request && request.item && request.item.id) {
+            return request.item.id;
+        }
+
+        if (info && info.title && window.AppBookmarks) {
+            return window.AppBookmarks.normalize(info.title);
+        }
+
+        return '';
+    }
+
+    function maxEpisodeNumber() {
+        if (!info || !info.episodes || info.episodes.length === 0) {
+            return 0;
+        }
+
+        return info.episodes.reduce((max, episode) => Math.max(max, Number(episode.episode) || 0), 0);
+    }
+
+    function updateBookmarkUi() {
+        if (!el || !el.bmBtn) {
+            return;
+        }
+
+        const id = bookmarkId();
+        const active = !!(id && window.AppBookmarks && window.AppBookmarks.has(id));
+        el.bmBtn.classList.toggle('is-active', active);
+        el.bmBtn.title = active ? 'Убрать из закладок' : 'Добавить в закладки';
+        el.bmBtn.setAttribute('aria-label', el.bmBtn.title);
+    }
+
+    /* ------------------------- Позиция просмотра ------------------------- */
+
+    function progressKey() {
+        const site = info && info.siteUrl ? info.siteUrl : '';
+        return STORAGE_PROGRESS + site + '|' + currentSeason + '|' + currentEpisode;
+    }
+
+    function loadProgress() {
+        if (isEmbedMode()) {
+            return null;
+        }
+
+        try {
+            const raw = localStorage.getItem(progressKey());
+            if (!raw) {
+                return null;
+            }
+
+            const data = JSON.parse(raw);
+            if (!data || !Number.isFinite(data.t) || data.t < 5) {
+                return null;
+            }
+
+            return data;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function saveProgress(force) {
+        if (!info || isEmbedMode()) {
+            return;
+        }
+
+        const duration = el.video.duration;
+        if (!Number.isFinite(duration) || duration <= 0) {
+            return;
+        }
+
+        const now = Date.now();
+        if (!force && now - lastSave < 5000) {
+            return;
+        }
+
+        lastSave = now;
+
+        try {
+            const time = el.video.currentTime;
+            if (!Number.isFinite(time) || time < 5) {
+                localStorage.removeItem(progressKey());
+                return;
+            }
+
+            localStorage.setItem(progressKey(), JSON.stringify({
+                t: Math.round(time),
+                d: Math.round(duration),
+                at: now
+            }));
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    /* ------------------------- Управление ------------------------- */
+
+    function updatePlayButton() {
+        el.playBtn.innerHTML = el.video.paused ? ICONS.play : ICONS.pause;
+        el.stage.classList.toggle('is-paused', el.video.paused);
+    }
+
+    function updateVolumeUi() {
+        const muted = el.video.muted || el.video.volume === 0;
+        el.muteBtn.innerHTML = muted ? ICONS.volumeMute : ICONS.volumeHigh;
+        el.volume.value = String(muted ? 0 : el.video.volume);
+        setRangeFill(el.volume, muted ? 0 : el.video.volume);
+    }
+
+    function currentEpisodeGroup() {
+        if (!info) {
+            return null;
+        }
+
+        return info.episodes.find((episode) => episode.season === currentSeason && episode.episode === currentEpisode) || null;
+    }
+
+    function episodePosition() {
+        if (!info) {
+            return { index: -1, total: 0 };
+        }
+
+        const index = info.episodes.findIndex((episode) => episode.season === currentSeason && episode.episode === currentEpisode);
+        return { index, total: info.episodes.length };
+    }
+
+    function updateEpisodeNav() {
+        const position = episodePosition();
+        el.prevBtn.disabled = position.index <= 0;
+        el.nextBtn.disabled = position.index < 0 || position.index >= position.total - 1;
+        el.epBadge.textContent = 'S' + currentSeason + ' · E' + currentEpisode;
+        el.epBadge.hidden = false;
+    }
+
+    function renderSeasons() {
+        if (!info || !info.seasons || info.seasons.length === 0) {
+            el.seasonSelect.disabled = true;
+            return;
+        }
+
+        el.seasonSelect.disabled = info.seasons.length < 2;
+        fillSelect(
+            el.seasonSelect,
+            info.seasons.map((season) => ({ value: season.season, label: season.label })),
+            currentSeason,
+            'label',
+            'value'
+        );
+    }
+
+    function renderEpisodes() {
+        if (!info) {
+            return;
+        }
+
+        const episodes = info.episodes.filter((episode) => episode.season === currentSeason);
+        fillSelect(
+            el.episodeSelect,
+            episodes.map((episode) => ({ value: episode.episode, label: episode.label })),
+            currentEpisode,
+            'label',
+            'value'
+        );
+
+        el.episodeSelect.disabled = episodes.length <= 1;
+    }
+
+    function renderVoices() {
+        const group = currentEpisodeGroup();
+        if (!group || group.voices.length === 0) {
+            clearSelect(el.voiceSelect);
+            el.voiceSelect.disabled = true;
+            return null;
+        }
+
+        const preferred = getPreferredVoice();
+        let selected = group.voices.find((voice) => voice.studio === preferred || voice.label === preferred);
+        if (!selected) {
+            selected = group.voices[0];
+        }
+
+        fillSelect(
+            el.voiceSelect,
+            group.voices.map((voice) => ({ value: voice.vkId, label: voice.label })),
+            selected.vkId,
+            'label',
+            'value'
+        );
+
+        el.voiceSelect.disabled = group.voices.length <= 1;
+        return selected;
+    }
+
+    function applyEpisode(autoplay) {
+        const voice = renderVoices();
+        updateEpisodeNav();
+
+        if (!voice) {
+            showError('Для этой серии не найдено ни одной озвучки.');
+            return;
+        }
+
+        currentVkId = voice.vkId;
+        pendingAutoplay = autoplay;
+
+        if (window.AppBookmarks) {
+            window.AppBookmarks.watched(bookmarkId(), currentEpisode);
+        }
+
+        if (isEmbedMode()) {
+            // Встроенный плеер источника: идентификатор серии — это адрес embed.
+            showSpinner(false);
+            hideError();
+            if (voice.vkId && voice.vkId.indexOf('http') === 0) {
+                el.embedFrame.hidden = false;
+                el.embedFrame.src = voice.vkId;
+            }
+
+            return;
+        }
+
+        if (cacheId) {
+            Bridge.send('media.drop', { id: cacheId });
+        }
+
+        cacheId = '';
+        updateCacheBadge(null);
+        pendingResume = autoplay ? loadProgress() : null;
+        requestSources(voice.vkId, autoplay);
+    }
+
+    function dropCurrentMedia() {
+        if (cacheId) {
+            Bridge.send('media.drop', { id: cacheId });
+        }
+
+        cacheId = '';
+        lastRemoteUrl = '';
+        updateCacheBadge(null);
+    }
+
+    function updateCacheBadge(percent, total, done, downloaded) {
+        if (!el || !el.cacheBadge) {
+            return;
+        }
+
+        if (percent === null) {
+            el.cacheBadge.hidden = true;
+            el.cacheBadge.textContent = '';
+            return;
+        }
+
+        el.cacheBadge.hidden = false;
+        el.cacheBadge.classList.toggle('is-done', !!done);
+
+        if (done) {
+            el.cacheBadge.textContent = 'Серия сохранена';
+        } else if (percent >= 1) {
+            el.cacheBadge.textContent = 'Загрузка ' + percent + '%';
+        } else {
+            el.cacheBadge.textContent = 'Загрузка…';
+        }
+    }
+
+    function startPrefetch(quality) {
+        if (!quality || !quality.url || !info) {
+            return;
+        }
+
+        var isHls = /\.m3u8($|\?)/i.test(quality.url);
+        var level = isHls ? Math.max(0, Number(quality.level) || 0) : -1;
+
+        cacheId = [info.siteUrl, currentVkId || '', currentSeason, currentEpisode, quality.height, level].join('|');
+        lastRemoteUrl = quality.url;
+
+        updateCacheBadge(0, 0, false);
+        Bridge.send('media.prefetch', { id: cacheId, url: quality.url, level: level });
+    }
+
+    function requestSources(vkId, autoplay) {
+        pendingTime = autoplay ? 0 : el.video.currentTime;
+        showSpinner(true);
+        hideError();
+        el.video.pause();
+        Bridge.send('player.sources', { vkId: vkId });
+    }
+
+    function applyQualities() {
+        const preferred = getPreferredQuality();
+        let selected = qualities.find((quality) => Number(quality.height) === preferred);
+        if (!selected && qualities.length > 0) {
+            // Ближайшее доступное качество (например, при сохранённых 144p
+            // у Kodik есть только 360p/480p/720p).
+            selected = qualities.reduce((best, quality) =>
+                Math.abs(Number(quality.height) - preferred) < Math.abs(Number(best.height) - preferred)
+                    ? quality
+                    : best, qualities[0]);
+        }
+
+        if (!selected) {
+            selected = qualities[0];
+        }
+
+        fillSelect(
+            el.qualitySelect,
+            qualities.map((quality) => ({ value: quality.height, label: quality.label })),
+            selected.height,
+            'label',
+            'value'
+        );
+
+        el.qualitySelect.disabled = qualities.length <= 1;
+        setPreferredQuality(selected.height);
+        return selected;
+    }
+
+    function playUrl(url, preserveTime) {
+        if (!url) {
+            showError('Источник не вернул ссылку на видеопоток.');
+            return;
+        }
+
+        const time = preserveTime ? (pendingTime > 0 ? pendingTime : el.video.currentTime) : 0;
+        pendingTime = 0;
+
+        const resume = pendingResume;
+        pendingResume = null;
+        const target = time > 0 ? time : resume && Number.isFinite(resume.t) ? resume.t : 0;
+
+        if (resume && time === 0 && target > 0) {
+            toastInfo('Продолжаем с ' + formatTime(target));
+        }
+
+        const wasPlaying = !el.video.paused;
+        const shouldPlay = pendingAutoplay || wasPlaying;
+        pendingAutoplay = true;
+        playingLocal = false;
+
+        const isHls = /\.m3u8($|\?)/i.test(url);
+
+        if (isHls) {
+            if (!window.Hls || !window.Hls.isSupported()) {
+                showError('Этот источник отдаёт HLS, который не поддерживается этим плеером.');
+                return;
+            }
+
+            destroyHls();
+            el.video.removeAttribute('src');
+            el.video.load();
+
+            hls = new window.Hls({
+                enableWorker: true,
+                lowLatencyMode: false,
+                backBufferLength: 120
+            });
+
+            hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+                const level = currentQuality ? Number(currentQuality.level) : -1;
+                if (level >= 0 && level < hls.levels.length) {
+                    hls.currentLevel = level;
+                }
+
+                if (target > 0) {
+                    try {
+                        el.video.currentTime = target;
+                    } catch (error) {
+                        /* noop */
+                    }
+                }
+
+                if (shouldPlay) {
+                    const playPromise = el.video.play();
+                    if (playPromise && typeof playPromise.catch === 'function') {
+                        playPromise.catch(() => updatePlayButton());
+                    }
+                } else {
+                    updatePlayButton();
+                }
+            });
+
+            hls.on(window.Hls.Events.ERROR, (event, data) => {
+                if (data && data.fatal) {
+                    showError('Ошибка HLS: ' + (data.details || data.type || 'неизвестно'));
+                }
+            });
+
+            hls.loadSource(url);
+            hls.attachMedia(el.video);
+            return;
+        }
+
+        destroyHls();
+
+        el.video.src = url;
+        el.video.load();
+
+        const restore = () => {
+            if (target > 0) {
+                try {
+                    el.video.currentTime = target;
+                } catch (error) {
+                    /* noop */
+                }
+            }
+
+            if (shouldPlay) {
+                const playPromise = el.video.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(() => updatePlayButton());
+                }
+            }
+
+            el.video.removeEventListener('loadedmetadata', restore);
+        };
+
+        el.video.addEventListener('loadedmetadata', restore);
+
+        if (!shouldPlay) {
+            updatePlayButton();
+        }
+    }
+
+    function destroyHls() {
+        if (hls) {
+            try {
+                hls.destroy();
+            } catch (error) {
+                /* noop */
+            }
+
+            hls = null;
+        }
+    }
+
+    function toastInfo(message) {
+        Bridge.send('toast', { kind: 'ok', message: message });
+    }
+
+    function goToEpisode(index) {
+        if (!info || index < 0 || index >= info.episodes.length) {
+            return;
+        }
+
+        saveProgress(true);
+        const episode = info.episodes[index];
+        currentSeason = episode.season;
+        currentEpisode = episode.episode;
+        renderSeasons();
+        renderEpisodes();
+        applyEpisode(true);
+    }
+
+    function showControls() {
+        el.controls.classList.add('is-active');
+        document.body.classList.remove('is-idle');
+        clearTimeout(hideTimer);
+
+        if (el.video.paused) {
+            return;
+        }
+
+        hideTimer = setTimeout(() => {
+            el.controls.classList.remove('is-active');
+            if (document.body.classList.contains('is-fullscreen')) {
+                document.body.classList.add('is-idle');
+            }
+        }, 2600);
+    }
+
+    /* ------------------------- Источник ------------------------- */
+
+    function renderPlayerSources(list, activeId, url) {
+        if (!el.playerSourceSelect) {
+            return;
+        }
+
+        const entries = (list || []).map((source) => ({
+            value: source.sourceId,
+            label: source.sourceName,
+            url: source.url
+        }));
+
+        const known = entries.some((entry) => entry.value === activeId);
+        if (!known) {
+            entries.unshift({ value: activeId, label: activeId, url: url });
+        }
+
+        fillSelect(el.playerSourceSelect, entries, activeId, 'label', 'value');
+        el.playerSourceSelect.disabled = entries.length <= 1;
+        el.playerSourceSelect.dataset.urls = JSON.stringify(entries.map((entry) => ({ id: entry.value, url: entry.url })));
+    }
+
+    function bindEvents() {
+        el.playBtn.addEventListener('click', () => {
+            if (el.video.paused) {
+                el.video.play().catch(() => {});
+            } else {
+                el.video.pause();
+            }
+        });
+
+        el.stage.addEventListener('click', (event) => {
+            if (event.target === el.video) {
+                el.playBtn.click();
+            }
+        });
+
+        el.stage.addEventListener('dblclick', (event) => {
+            if (event.target === el.video) {
+                toggleFullscreen();
+            }
+        });
+
+        el.stage.addEventListener('mousemove', showControls);
+        el.stage.addEventListener('mouseleave', () => {
+            if (!el.video.paused) {
+                el.controls.classList.remove('is-active');
+            }
+        });
+
+        el.seek.addEventListener('input', () => {
+            const duration = el.video.duration || 0;
+            if (duration > 0) {
+                el.video.currentTime = (Number(el.seek.value) / 1000) * duration;
+            }
+
+            setRangeFill(el.seek, Number(el.seek.value) / 1000);
+        });
+
+        el.volume.addEventListener('input', () => {
+            el.video.muted = Number(el.volume.value) === 0;
+            el.video.volume = Number(el.volume.value);
+            try {
+                localStorage.setItem(STORAGE_VOLUME, String(el.video.volume));
+            } catch (error) {
+                /* noop */
+            }
+
+            updateVolumeUi();
+        });
+
+        el.muteBtn.addEventListener('click', () => {
+            el.video.muted = !el.video.muted;
+            if (!el.video.muted && el.video.volume === 0) {
+                el.video.volume = 0.6;
+            }
+
+            updateVolumeUi();
+        });
+
+        el.fsBtn.addEventListener('click', toggleFullscreen);
+
+        el.pipBtn.addEventListener('click', () => {
+            if (document.pictureInPictureElement) {
+                document.exitPictureInPicture().catch(() => {});
+            } else if (document.pictureInPictureEnabled) {
+                el.video.requestPictureInPicture().catch(() => {});
+            }
+        });
+
+        el.prevBtn.addEventListener('click', () => {
+            const position = episodePosition();
+            goToEpisode(position.index - 1);
+        });
+
+        el.nextBtn.addEventListener('click', () => {
+            const position = episodePosition();
+            goToEpisode(position.index + 1);
+        });
+
+        el.retryBtn.addEventListener('click', () => {
+            if (currentVkId) {
+                requestSources(currentVkId, true);
+            }
+        });
+
+        el.playerSourceSelect.addEventListener('change', () => {
+            let urls = [];
+            try {
+                urls = JSON.parse(el.playerSourceSelect.dataset.urls || '[]');
+            } catch (error) {
+                urls = [];
+            }
+
+            const selected = urls.find((entry) => entry.id === el.playerSourceSelect.value);
+            if (selected && selected.url) {
+                saveProgress(true);
+                options.onSourceChange(selected.id, selected.url);
+            }
+        });
+
+        el.seasonSelect.addEventListener('change', () => {
+            currentSeason = Number(el.seasonSelect.value);
+            const episodes = info.episodes.filter((episode) => episode.season === currentSeason);
+            currentEpisode = episodes.length > 0 ? episodes[0].episode : 1;
+            renderEpisodes();
+            applyEpisode(true);
+        });
+
+        el.episodeSelect.addEventListener('change', () => {
+            currentEpisode = Number(el.episodeSelect.value);
+            applyEpisode(true);
+        });
+
+        el.voiceSelect.addEventListener('change', () => {
+            const group = currentEpisodeGroup();
+            const voice = group ? group.voices.find((item) => item.vkId === el.voiceSelect.value) : null;
+            if (voice) {
+                setPreferredVoice(voice.studio);
+                currentVkId = voice.vkId;
+
+                const previousId = cacheId;
+                cacheId = '';
+                updateCacheBadge(null);
+
+                requestSources(voice.vkId, false);
+
+                if (previousId) {
+                    Bridge.send('media.drop', { id: previousId });
+                }
+            }
+        });
+
+        el.qualitySelect.addEventListener('change', () => {
+            const height = Number(el.qualitySelect.value);
+            const quality = qualities.find((item) => Number(item.height) === height);
+            if (!quality) {
+                return;
+            }
+
+            setPreferredQuality(height);
+            currentQuality = quality;
+
+            const previousId = cacheId;
+            cacheId = '';
+            updateCacheBadge(null);
+
+            if (hls && Number(quality.level) >= 0 && !playingLocal) {
+                hls.currentLevel = Number(quality.level);
+                if (previousId) {
+                    Bridge.send('media.drop', { id: previousId });
+                }
+
+                startPrefetch(quality);
+                return;
+            }
+
+            playUrl(quality.url, true);
+            if (previousId) {
+                Bridge.send('media.drop', { id: previousId });
+            }
+
+            startPrefetch(quality);
+        });
+
+        el.video.addEventListener('play', updatePlayButton);
+        el.video.addEventListener('pause', () => {
+            updatePlayButton();
+            document.body.classList.remove('is-idle');
+            el.controls.classList.add('is-active');
+            saveProgress(true);
+        });
+        el.video.addEventListener('volumechange', updateVolumeUi);
+
+        el.video.addEventListener('loadedmetadata', () => {
+            el.timeTotal.textContent = formatTime(el.video.duration);
+            showSpinner(false);
+        });
+
+        el.video.addEventListener('timeupdate', () => {
+            const duration = el.video.duration || 0;
+            if (duration > 0) {
+                el.seek.value = String(Math.round((el.video.currentTime / duration) * 1000));
+                setRangeFill(el.seek, el.video.currentTime / duration);
+            }
+
+            el.timeCurrent.textContent = formatTime(el.video.currentTime);
+            saveProgress(false);
+        });
+
+        el.video.addEventListener('waiting', () => showSpinner(true));
+        el.video.addEventListener('playing', () => {
+            showSpinner(false);
+            hideError();
+        });
+
+        el.video.addEventListener('canplay', () => showSpinner(false));
+
+        el.video.addEventListener('error', () => {
+            if (el.video.error) {
+                showError('Код ошибки: ' + el.video.error.code + '. Попробуйте выбрать другое качество или озвучку.');
+            }
+        });
+
+        el.video.addEventListener('ended', () => {
+            saveProgress(true);
+            const position = episodePosition();
+            if (position.index >= 0 && position.index < position.total - 1) {
+                goToEpisode(position.index + 1);
+            }
+        });
+
+        document.addEventListener('keydown', (event) => {
+            if (el.playerView.hidden) {
+                return;
+            }
+
+            const target = event.target;
+            if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+                return;
+            }
+
+            switch (event.key) {
+                case ' ':
+                case 'k':
+                    event.preventDefault();
+                    el.playBtn.click();
+                    showControls();
+                    break;
+                case 'ArrowLeft':
+                    event.preventDefault();
+                    el.video.currentTime = Math.max(0, el.video.currentTime - 10);
+                    showControls();
+                    break;
+                case 'ArrowRight':
+                    event.preventDefault();
+                    el.video.currentTime = Math.min(el.video.duration || 0, el.video.currentTime + 10);
+                    showControls();
+                    break;
+                case 'ArrowUp':
+                    event.preventDefault();
+                    el.video.volume = Math.min(1, el.video.volume + 0.05);
+                    updateVolumeUi();
+                    break;
+                case 'ArrowDown':
+                    event.preventDefault();
+                    el.video.volume = Math.max(0, el.video.volume - 0.05);
+                    updateVolumeUi();
+                    break;
+                case 'm':
+                    el.muteBtn.click();
+                    break;
+                case 'f':
+                    toggleFullscreen();
+                    break;
+                case 'Escape':
+                    if (document.body.classList.contains('is-fullscreen')) {
+                        setFullscreen(false);
+                    } else if (!document.fullscreenElement) {
+                        options.onBack();
+                    }
+                    break;
+            }
+        });
+
+        window.addEventListener('beforeunload', () => saveProgress(true));
+    }
+
+    function toggleFullscreen() {
+        setFullscreen(!document.body.classList.contains('is-fullscreen'));
+    }
+
+    function setFullscreen(on) {
+        document.body.classList.toggle('is-fullscreen', on);
+        if (!on) {
+            document.body.classList.remove('is-idle');
+        }
+
+        el.fsBtn.title = on ? 'Выйти из полноэкранного режима (F)' : 'Во весь экран (F)';
+        Bridge.send('window.fullscreen', { on: on });
+    }
+
+    const PlayerView = {
+        init(customOptions) {
+            options = Object.assign(options, customOptions || {});
+            el = {
+                playerView: document.getElementById('playerView'),
+                stage: document.getElementById('stage'),
+                video: document.getElementById('video'),
+                embedFrame: document.getElementById('embedFrame'),
+                spinner: document.getElementById('spinner'),
+                stageError: document.getElementById('stageError'),
+                stageErrorText: document.getElementById('stageErrorText'),
+                retryBtn: document.getElementById('retryBtn'),
+                controls: document.getElementById('controls'),
+                seek: document.getElementById('seek'),
+                playBtn: document.getElementById('playBtn'),
+                prevBtn: document.getElementById('prevBtn'),
+                nextBtn: document.getElementById('nextBtn'),
+                timeCurrent: document.getElementById('timeCurrent'),
+                timeTotal: document.getElementById('timeTotal'),
+                muteBtn: document.getElementById('muteBtn'),
+                volume: document.getElementById('volume'),
+                pipBtn: document.getElementById('pipBtn'),
+                fsBtn: document.getElementById('fsBtn'),
+                epBadge: document.getElementById('epBadge'),
+                seasonSelect: document.getElementById('seasonSelect'),
+                episodeSelect: document.getElementById('episodeSelect'),
+                voiceSelect: document.getElementById('voiceSelect'),
+                qualitySelect: document.getElementById('qualitySelect'),
+                playerSourceSelect: document.getElementById('playerSourceSelect'),
+                title: document.getElementById('playerTitle'),
+                sub: document.getElementById('playerSub'),
+                siteLink: document.getElementById('siteLink'),
+                backBtn: document.getElementById('backBtn'),
+                bmBtn: document.getElementById('bmBtn'),
+                cacheBadge: document.getElementById('cacheBadge'),
+                descBlock: document.getElementById('playerDescBlock'),
+                descText: document.getElementById('playerDescText')
+            };
+
+            el.playBtn.innerHTML = ICONS.play;
+            el.prevBtn.innerHTML = ICONS.prev;
+            el.nextBtn.innerHTML = ICONS.next;
+            el.muteBtn.innerHTML = ICONS.volumeHigh;
+            el.fsBtn.innerHTML = ICONS.fullscreen;
+            el.pipBtn.innerHTML = ICONS.pip;
+            el.pipBtn.hidden = !document.pictureInPictureEnabled;
+            el.bmBtn.innerHTML = ICONS.bookmark;
+
+            try {
+                const volume = Number(localStorage.getItem(STORAGE_VOLUME));
+                el.video.volume = Number.isFinite(volume) && volume >= 0 && volume <= 1 ? volume : 1;
+            } catch (error) {
+                el.video.volume = 1;
+            }
+
+            updateVolumeUi();
+            updatePlayButton();
+            bindEvents();
+
+            el.backBtn.addEventListener('click', () => options.onBack());
+            el.bmBtn.addEventListener('click', () => {
+                if (!info || !window.AppBookmarks) {
+                    return;
+                }
+
+                const id = bookmarkId();
+                if (!id) {
+                    return;
+                }
+
+                const entry = {
+                    id: id,
+                    title: info.title,
+                    coverUrl: request && request.item ? request.item.coverUrl : '',
+                    episode: request && request.item ? request.item.episode : (maxEpisodeNumber() + ' серия'),
+                    episodeCount: maxEpisodeNumber(),
+                    watched: currentEpisode,
+                    sources: request && request.item && request.item.sources && request.item.sources.length
+                        ? request.item.sources
+                        : [{ sourceId: info.sourceId, sourceName: info.sourceName, url: info.siteUrl }],
+                    addedAt: Date.now(),
+                    sortAt: Date.now()
+                };
+
+                const active = window.AppBookmarks.toggle(entry);
+                el.bmBtn.classList.toggle('is-active', active);
+                el.bmBtn.title = active ? 'Убрать из закладок' : 'Добавить в закладки';
+            });
+            el.siteLink.addEventListener('click', () => {
+                if (info && info.siteUrl) {
+                    Bridge.send('app.openExternal', { url: info.siteUrl });
+                }
+            });
+        },
+
+        open(nextRequest) {
+            request = nextRequest;
+            info = null;
+            qualities = [];
+            currentVkId = null;
+            currentSeason = 1;
+            currentEpisode = 1;
+            pendingResume = null;
+            lastSave = 0;
+            currentQuality = null;
+            playingLocal = false;
+
+            destroyHls();
+            cacheId = '';
+            updateCacheBadge(null);
+            el.descBlock.hidden = true;
+            el.descText.textContent = '';
+
+            document.body.classList.remove('is-embed');
+            el.embedFrame.hidden = true;
+            el.embedFrame.src = 'about:blank';
+
+            hideError();
+            showSpinner(true);
+            el.video.pause();
+            el.video.removeAttribute('src');
+            el.video.load();
+
+            el.title.textContent = request.item ? request.item.title : 'Загрузка…';
+            const pendingSource = (request.sources || []).find((source) => source.sourceId === request.sourceId);
+            el.sub.textContent = pendingSource
+                ? pendingSource.sourceName
+                : (request.item && request.item.episode ? request.item.episode : '');
+            el.video.poster = request.item && request.item.coverUrl ? request.item.coverUrl : '';
+            el.timeCurrent.textContent = '0:00';
+            el.timeTotal.textContent = '0:00';
+            el.seek.value = '0';
+            setRangeFill(el.seek, 0);
+            updatePlayButton();
+
+            clearSelect(el.seasonSelect);
+            clearSelect(el.episodeSelect);
+            clearSelect(el.voiceSelect);
+            clearSelect(el.qualitySelect);
+            renderPlayerSources(request.sources || [], request.sourceId, request.detailUrl);
+            updateBookmarkUi();
+
+            Bridge.send('player.open', {
+                sourceId: request.sourceId,
+                detailUrl: request.detailUrl,
+                coverUrl: request.item ? request.item.coverUrl : ''
+            });
+        },
+
+        handleInfo(message) {
+            if (!el || el.playerView.hidden) {
+                return;
+            }
+
+            info = message;
+            el.title.textContent = info.title || 'Без названия';
+            updateBookmarkUi();
+
+            const description = (info.description || '').trim();
+            el.descText.textContent = description;
+            el.descBlock.hidden = description.length === 0;
+
+            const embed = !!info.embedUrl;
+            document.body.classList.toggle('is-embed', embed);
+
+            if (embed) {
+                el.video.pause();
+                el.video.removeAttribute('src');
+                el.video.load();
+                el.embedFrame.src = info.embedUrl;
+                el.embedFrame.hidden = false;
+                el.sub.textContent = [info.sourceName, 'встроенный плеер'].filter(Boolean).join(' · ');
+                showSpinner(false);
+                hideError();
+            } else {
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+                el.sub.textContent = [info.sourceName, info.isSerial ? 'сериал' : 'фильм'].filter(Boolean).join(' · ');
+            }
+
+            if (!info.episodes || info.episodes.length === 0) {
+                if (!embed) {
+                    const text = 'Источник не вернул список серий.';
+                    showError(text);
+                    notifyFailure(text);
+                } else {
+                    notifyReady();
+                }
+
+                return;
+            }
+
+            notifyReady();
+
+            currentSeason = info.episodes[0].season;
+            currentEpisode = info.episodes[0].episode;
+
+            renderSeasons();
+            renderEpisodes();
+            applyEpisode(false);
+        },
+
+        handleSources(message) {
+            if (!el || el.playerView.hidden) {
+                return;
+            }
+
+            if (message.embedUrl) {
+                document.body.classList.add('is-embed');
+                el.embedFrame.src = message.embedUrl;
+                el.embedFrame.hidden = false;
+                showSpinner(false);
+                hideError();
+                return;
+            }
+
+            if (isEmbedMode()) {
+                return;
+            }
+
+            qualities = (message.qualities || []).slice();
+            if (qualities.length === 0) {
+                const text = 'Не удалось получить видеопоток. Возможно, серия ещё не загружена.';
+                showError(text);
+                notifyFailure(text);
+                return;
+            }
+
+            const selected = applyQualities();
+            currentQuality = selected;
+            playUrl(selected.url, pendingTime > 0);
+            startPrefetch(selected);
+            showControls();
+        },
+
+        handleError(message) {
+            if (!el || el.playerView.hidden) {
+                return;
+            }
+
+            const text = message.message || 'Ошибка загрузки плеера.';
+            showError(text);
+            notifyFailure(text);
+        },
+
+        handleMediaProgress(message) {
+            if (!el || !cacheId || message.id !== cacheId) {
+                return;
+            }
+
+            const percent = message.total > 0
+                ? Math.round((message.downloaded / message.total) * 100)
+                : 0;
+
+            updateCacheBadge(Math.min(99, percent), message.total, false, message.downloaded);
+        },
+
+        handleMediaReady(message) {
+            if (!el || !cacheId || message.id !== cacheId || !message.url) {
+                return;
+            }
+
+            updateCacheBadge(100, 0, true);
+
+            if (el.video.src && el.video.src.indexOf('media.animeagg.local') >= 0) {
+                return;
+            }
+
+            const wasPlaying = !el.video.paused;
+            const time = el.video.currentTime;
+
+            if (/\.m3u8($|\?)/i.test(message.url)) {
+                if (!window.Hls || !window.Hls.isSupported()) {
+                    return;
+                }
+
+                destroyHls();
+                hls = new window.Hls({
+                    enableWorker: true,
+                    lowLatencyMode: false,
+                    backBufferLength: 120
+                });
+
+                hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+                    playingLocal = true;
+                    if (time > 0) {
+                        try {
+                            el.video.currentTime = time;
+                        } catch (error) {
+                            /* noop */
+                        }
+                    }
+
+                    if (wasPlaying) {
+                        el.video.play().catch(() => {});
+                    }
+                });
+
+                hls.loadSource(message.url);
+                hls.attachMedia(el.video);
+                return;
+            }
+
+            el.video.src = message.url;
+            el.video.load();
+
+            const restore = () => {
+                if (time > 0) {
+                    try {
+                        el.video.currentTime = time;
+                    } catch (error) {
+                        /* noop */
+                    }
+                }
+
+                if (wasPlaying) {
+                    el.video.play().catch(() => {});
+                }
+
+                el.video.removeEventListener('loadedmetadata', restore);
+            };
+
+            el.video.addEventListener('loadedmetadata', restore);
+        },
+
+        handleMediaError(message) {
+            if (!el || !cacheId || message.id !== cacheId) {
+                return;
+            }
+
+            updateCacheBadge(null);
+        },
+
+        reset() {
+            if (document.body.classList.contains('is-fullscreen')) {
+                setFullscreen(false);
+            }
+
+            destroyHls();
+            playingLocal = false;
+            cacheId = '';
+            updateCacheBadge(null);
+            saveProgress(true);
+            el.video.pause();
+            el.video.removeAttribute('src');
+            el.video.load();
+            document.body.classList.remove('is-embed');
+            document.body.classList.remove('is-idle');
+            if (el.embedFrame) {
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+            }
+
+            info = null;
+            request = null;
+            qualities = [];
+            currentVkId = null;
+            hideError();
+        }
+    };
+
+    window.PlayerView = PlayerView;
+})();

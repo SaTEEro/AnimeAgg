@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AnimeAgg</title>
+    <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+        <linearGradient id="bmGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#8b5cf6"/>
+            <stop offset="1" stop-color="#22d3ee"/>
+        </linearGradient>
+    </defs>
+</svg>
+<div class="app" id="app">
+
+    <!-- ======================= Верхняя панель (заголовок окна) ======================= -->
+    <header class="topbar" id="topbar">
+        <button class="brand" id="brandBtn" type="button" title="На главную">
+            <span class="brand__mark">
+                <svg viewBox="0 0 256 256" aria-hidden="true">
+                    <defs>
+                        <linearGradient id="brandGradient" x1="0" y1="0" x2="1" y2="0">
+                            <stop offset="0" stop-color="#8b5cf6"/>
+                            <stop offset="1" stop-color="#22d3ee"/>
+                        </linearGradient>
+                    </defs>
+                    <rect width="256" height="256" rx="56" fill="#1b232d"/>
+                    <path d="M128 28 48 222h40l40-104 40 104h40L128 28Z" fill="url(#brandGradient)"/>
+                    <path d="M116 142v60l44-30-44-30Z" fill="url(#brandGradient)"/>
+                </svg>
+            </span>
+            <span class="brand__name">Anime<b>Agg</b></span>
+        </button>
+
+        <div class="search" id="searchWrap">
+            <svg class="search__icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M10.5 3a7.5 7.5 0 1 0 4.55 13.46l4.24 4.24 1.41-1.42-4.24-4.24A7.5 7.5 0 0 0 10.5 3Zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11Z"/>
+            </svg>
+            <input id="search" type="search" placeholder="Поиск по названию…" autocomplete="off" spellcheck="false" aria-label="Поиск по названию">
+            <button class="search__clear" id="searchClear" type="button" title="Очистить" hidden>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.3 5.7 12 12l6.3 6.3-1.4 1.4L10.6 13.4 4.3 19.7 2.9 18.3 9.2 12 2.9 5.7 4.3 4.3l6.3 6.3 6.3-6.3 1.4 1.4Z"/></svg>
+            </button>
+        </div>
+
+        <button class="icon-btn" id="refresh" type="button" title="Обновить каталог" aria-label="Обновить каталог">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5V2L7 6.5 12 11V8a4.5 4.5 0 1 1-4.4 5.5H5.5A6.5 6.5 0 1 0 12 5Z"/>
+            </svg>
+        </button>
+
+        <div class="window-controls">
+            <button class="win-btn" id="winMinBtn" type="button" title="Свернуть" aria-label="Свернуть">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11h14v2H5v-2Z"/></svg>
+            </button>
+            <button class="win-btn" id="winMaxBtn" type="button" title="Развернуть" aria-label="Развернуть">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6V6Zm2 2v8h8V8H8Z"/></svg>
+            </button>
+            <button class="win-btn win-btn--close" id="winCloseBtn" type="button" title="Закрыть" aria-label="Закрыть">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12 19 17.6 17.6 19 12 13.4 6.4 19 5 17.6 10.6 12 5 6.4 6.4 5Z"/></svg>
+            </button>
+        </div>
+    </header>
+
+    <!-- ======================= Вкладки разделов ======================= -->
+    <nav class="tabsbar">
+        <div class="tabs" id="tabs" role="tablist"></div>
+        <div class="tabsbar__meta" id="catalogMeta">Загрузка каталога…</div>
+
+        <label class="tabsbar__filter" title="Сортировка по источнику">
+            <span class="tabsbar__filter-label">Источник</span>
+            <span class="field__control">
+                <select class="select select--compact" id="sourceSelect" aria-label="Источник"></select>
+                <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+            </span>
+        </label>
+    </nav>
+
+    <div class="progress" id="progress" hidden><div class="progress__bar" id="progressBar"></div></div>
+
+    <!-- ======================= Каталог ======================= -->
+    <main class="view" id="catalogView">
+        <section class="grid" id="grid" aria-live="polite"></section>
+
+        <div class="empty" id="empty" hidden>
+            <div class="empty__icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3a7.5 7.5 0 1 0 4.55 13.46l4.24 4.24 1.41-1.42-4.24-4.24A7.5 7.5 0 0 0 10.5 3Zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11Z"/></svg>
+            </div>
+            <div class="empty__title">Ничего не найдено</div>
+            <div class="empty__text" id="emptyText">Попробуйте изменить запрос или обновите каталог.</div>
+            <button class="btn" id="emptyRetry" type="button">Обновить каталог</button>
+        </div>
+    </main>
+
+    <!-- ======================= Плеер ======================= -->
+    <main class="view view--player" id="playerView" hidden>
+        <div class="player">
+            <div class="player__head">
+                <button class="btn btn--ghost" id="backBtn" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.7 5.3 8 12l6.7 6.7 1.4-1.4L10.8 12l5.3-5.3-1.4-1.4Z"/></svg>
+                    <span>Назад</span>
+                </button>
+
+                <button class="bookmark-btn" id="bmBtn" type="button" title="Добавить в закладки" aria-label="Добавить в закладки"></button>
+
+                <div class="player__heading">
+                    <h1 class="player__title" id="playerTitle">Загрузка…</h1>
+                    <div class="player__sub" id="playerSub"></div>
+                </div>
+
+                <div class="player__cache" id="cacheBadge" hidden></div>
+
+                <button class="btn btn--ghost" id="siteLink" type="button">Открыть на сайте</button>
+            </div>
+
+            <div class="stage" id="stage">
+                <video id="video" playsinline preload="metadata"></video>
+                <iframe id="embedFrame" class="embed-frame" title="Плеер источника" hidden
+                        allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                        allowfullscreen referrerpolicy="no-referrer"></iframe>
+
+                <div class="stage__spinner" id="spinner" hidden><div class="spinner"></div></div>
+
+                <div class="stage__error" id="stageError" hidden>
+                    <div class="stage__error-title">Не удалось загрузить видео</div>
+                    <div class="stage__error-text" id="stageErrorText"></div>
+                    <button class="btn" id="retryBtn" type="button">Повторить</button>
+                </div>
+
+                <div class="controls" id="controls">
+                    <div class="controls__timeline">
+                        <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Позиция воспроизведения">
+                    </div>
+
+                    <div class="controls__row">
+                        <button class="ctrl" id="playBtn" type="button" title="Воспроизвести (Space)"></button>
+                        <button class="ctrl" id="prevBtn" type="button" title="Предыдущая серия"></button>
+                        <button class="ctrl" id="nextBtn" type="button" title="Следующая серия"></button>
+
+                        <div class="controls__time">
+                            <span id="timeCurrent">0:00</span>
+                            <span class="controls__time-sep">/</span>
+                            <span id="timeTotal">0:00</span>
+                        </div>
+
+                        <div class="controls__volume">
+                            <button class="ctrl" id="muteBtn" type="button" title="Звук"></button>
+                            <input type="range" id="volume" min="0" max="1" step="0.01" value="1" aria-label="Громкость">
+                        </div>
+
+                        <div class="controls__spacer"></div>
+
+                        <button class="ctrl ctrl--text" id="epBadge" type="button" hidden></button>
+                        <button class="ctrl" id="pipBtn" type="button" title="Картинка в картинке"></button>
+                        <button class="ctrl" id="fsBtn" type="button" title="Во весь экран (F)"></button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel" id="playerPanel">
+                <label class="field">
+                    <span class="field__label">Источник</span>
+                    <span class="field__control">
+                        <select class="select" id="playerSourceSelect" aria-label="Источник"></select>
+                        <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                    </span>
+                </label>
+
+                <label class="field field--season">
+                    <span class="field__label">Сезон</span>
+                    <span class="field__control">
+                        <select class="select" id="seasonSelect"></select>
+                        <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                    </span>
+                </label>
+
+                <label class="field field--episode">
+                    <span class="field__label">Серия</span>
+                    <span class="field__control">
+                        <select class="select" id="episodeSelect"></select>
+                        <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                    </span>
+                </label>
+
+                <label class="field field--wide field--voice">
+                    <span class="field__label">Озвучка</span>
+                    <span class="field__control">
+                        <select class="select" id="voiceSelect"></select>
+                        <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                    </span>
+                </label>
+
+                <label class="field field--quality">
+                    <span class="field__label">Качество</span>
+                    <span class="field__control">
+                        <select class="select" id="qualitySelect"></select>
+                        <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                    </span>
+                </label>
+            </div>
+
+            <section class="player__desc" id="playerDescBlock" hidden>
+                <h2 class="player__desc-title">Описание</h2>
+                <div class="player__desc-text" id="playerDescText"></div>
+            </section>
+        </div>
+    </main>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<script src="vendor/hls.min.js"></script>
+<script src="js/bridge.js"></script>
+<script src="js/player.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
