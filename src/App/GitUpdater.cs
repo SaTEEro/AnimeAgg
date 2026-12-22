@@ -138,7 +138,9 @@ namespace AnimeAgg.App
             {
                 var exe = Process.GetCurrentProcess().MainModule.FileName;
                 var scriptPath = Path.Combine(Path.GetTempPath(), "animeagg-update.ps1");
-                File.WriteAllText(scriptPath, UpdateScript, new UTF8Encoding(false));
+                // PowerShell 5.1 читает .ps1 без BOM как ANSI — с кириллицей в логах
+                // скрипт иначе ломается на разборе.
+                File.WriteAllText(scriptPath, UpdateScript, new UTF8Encoding(true));
 
                 var arguments = string.Format(
                     "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{0}\" -ProcessId {1} -Root \"{2}\" -Exe \"{3}\" -Git \"{4}\"",
