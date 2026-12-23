@@ -4,6 +4,9 @@
 (AnimeVost, DreamersCast, AnimeGO), показывает их единой сеткой без дублей и
 проигрывает видео во встроенном плеере с выбором сезона, серии, озвучки и качества.
 
+**Скачать готовую сборку:** [AnimeAgg 1.0.0 для Windows](https://github.com/SaTEEro/AnimeAgg/releases/latest)
+(Windows 10/11 x64, .NET Framework 4.8, WebView2 Runtime).
+
 ---
 
 ## Возможности
