@@ -15,6 +15,13 @@ namespace AnimeAgg.App
         public string Available { get; set; }
         public bool CanUpdate { get; set; }
         public string Reason { get; set; }
+
+        /// <summary>"git" — обновление через git pull и пересборку, "release" — из GitHub Releases.</summary>
+        public string Kind { get; set; } = "git";
+
+        public string DownloadUrl { get; set; }
+        public string AssetName { get; set; }
+        public string Digest { get; set; }
     }
 
     /// <summary>
@@ -298,7 +305,7 @@ namespace AnimeAgg.App
             }
         }
 
-        private static int CompareVersions(string left, string right)
+        internal static int CompareVersions(string left, string right)
         {
             var a = ParseVersion(left);
             var b = ParseVersion(right);

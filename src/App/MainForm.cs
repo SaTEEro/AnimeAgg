@@ -52,6 +52,7 @@ namespace AnimeAgg.App
         private bool _webReady;
         private bool _updateChecking;
         private bool _updateNotified;
+        private UpdateInfo _pendingUpdate;
         private bool _sectionFinished;
         private bool _firstPageRendered;
         private bool _isFullscreen;
@@ -624,15 +625,7 @@ namespace AnimeAgg.App
                         break;
 
                     case "update.apply":
-                        if (GitUpdater.StartUpdate(out var updateError))
-                        {
-                            Close();
-                        }
-                        else
-                        {
-                            SendToast("error", updateError);
-                        }
-
+                        await ApplyUpdateAsync().ConfigureAwait(true);
                         break;
 
                     case "app.openExternal":
@@ -695,8 +688,10 @@ namespace AnimeAgg.App
                 }
 
                 var info = await Task
-                    .Run(() => GitUpdater.CheckAsync(AppInfo.Version, CancellationToken.None))
+                    .Run(() => UpdateService.CheckAsync(AppInfo.Version, CancellationToken.None))
                     .ConfigureAwait(true);
+
+                _pendingUpdate = info;
 
                 Send(new Dictionary<string, object>
                 {
@@ -704,7 +699,8 @@ namespace AnimeAgg.App
                     { "current", info.Current ?? AppInfo.Version },
                     { "available", info.Available ?? string.Empty },
                     { "canUpdate", info.CanUpdate },
-                    { "reason", info.Reason ?? string.Empty }
+                    { "reason", info.Reason ?? string.Empty },
+                    { "kind", info.Kind ?? string.Empty }
                 });
 
                 if (info.CanUpdate && !_updateNotified)
@@ -737,6 +733,58 @@ namespace AnimeAgg.App
             if (!string.IsNullOrEmpty(error))
             {
                 SendToast("error", "Не удалось обновить: " + error);
+            }
+        }
+
+        private async Task ApplyUpdateAsync()
+        {
+            var update = _pendingUpdate;
+            if (update == null || !update.CanUpdate)
+            {
+                SendToast("info", "Обновление не найдено. Проверьте ещё раз.");
+                return;
+            }
+
+            if (string.Equals(update.Kind, "git", StringComparison.OrdinalIgnoreCase))
+            {
+                if (GitUpdater.StartUpdate(out var gitError))
+                {
+                    Close();
+                }
+                else
+                {
+                    SendToast("error", gitError);
+                }
+
+                return;
+            }
+
+            SendToast("info", "Скачиваем обновление…");
+            try
+            {
+                var zip = await ReleaseUpdater
+                    .DownloadAsync(update, CancellationToken.None)
+                    .ConfigureAwait(true);
+
+                if (string.IsNullOrWhiteSpace(zip))
+                {
+                    SendToast("error", "Не удалось скачать обновление.");
+                    return;
+                }
+
+                if (ReleaseUpdater.StartInstall(zip, out var installError))
+                {
+                    Close();
+                }
+                else
+                {
+                    SendToast("error", installError);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[update] download: " + ex);
+                SendToast("error", "Не удалось скачать обновление: " + ex.Message);
             }
         }
 

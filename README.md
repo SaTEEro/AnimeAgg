@@ -4,7 +4,7 @@
 (AnimeVost, DreamersCast, AnimeGO), показывает их единой сеткой без дублей и
 проигрывает видео во встроенном плеере с выбором сезона, серии, озвучки и качества.
 
-**Скачать готовую сборку:** [AnimeAgg 1.0.0 для Windows](https://github.com/SaTEEro/AnimeAgg/releases/latest)
+**Скачать готовую сборку:** [AnimeAgg — последний релиз](https://github.com/SaTEEro/AnimeAgg/releases/latest)
 (Windows 10/11 x64, .NET Framework 4.8, WebView2 Runtime).
 
 ---
@@ -87,18 +87,22 @@ bin\AnimeAgg.exe --screenshot "%TEMP%\player.png" "#/watch?src=animevost&url=<с
 
 Исходники и релизы: [github.com/SaTEEro/AnimeAgg](https://github.com/SaTEEro/AnimeAgg).
 
-- В правой части шапки показывается версия приложения (`v1.0.0`).
-- При запуске приложение тихо делает `git fetch` в своей git-копии и сравнивает
-  версию из `origin/master` (`src/App/AppInfo.cs`).
-- Если на GitHub версия новее, рядом появляется кнопка «Обновить до vX».
-- По нажатию: приложение закрывается, внешний скрипт делает `git pull --ff-only`,
-  запускает `build.ps1` и снова открывает `AnimeAgg.exe`. На время обновления
-  создаётся резервная копия exe; при ошибке она возвращается, а в приложении
-  показывается причина.
-- Обновление работает только при запуске из git-копии проекта и требует
-  установленного **Git for Windows**. Если в рабочей копии есть локальные
-  изменения, автообновление отключается, чтобы ничего не потерять.
+- В правой части шапки показывается версия приложения (`v1.0.1`).
+- **Переносимая сборка** (zip из Releases): при запуске проверяет последний
+  релиз на GitHub. Если версия новее, появляется кнопка «Обновить до vX» —
+  приложение скачивает `AnimeAgg-*-win64.zip`, заменяет файлы и перезапускается.
+  Git и пересборка не нужны.
+- **Запуск из git-копии**: проверяется версия в `origin/master`
+  (`src/App/AppInfo.cs`), по кнопке выполняется `git pull --ff-only` →
+  `build.ps1` → перезапуск. Если в рабочей копии есть локальные изменения,
+  git-обновление отключается, чтобы ничего не потерять.
+- На время обновления создаётся резервная копия; при ошибке файлы
+  возвращаются, а в приложении показывается причина.
 - Лог обновления: `%TEMP%\animeagg-update.log`.
+
+Для выпуска новой версии: поднять `Version` в `src/App/AppInfo.cs`,
+закоммитить, поставить тег `vX.Y.Z` и выполнить `tools\release.ps1`
+(собирает `dist\AnimeAgg-X.Y.Z-win64.zip` и публикует GitHub Release).
 
 ---
 
@@ -109,13 +113,16 @@ AnimeAgg/
 ├─ build.ps1             сборка через csc.exe (Roslyn)
 ├─ run.ps1               сборка + запуск
 ├─ selftest.ps1          диагностика парсинга без UI
+├─ tools/release.ps1     сборка portable-архива и GitHub Release
 ├─ lib/                  Microsoft.Web.WebView2.*, WebView2Loader, Roslyn
 ├─ src/
 │  ├─ Program.cs         точка входа, режимы --selftest / --screenshot
 │  ├─ App/
 │  │  ├─ MainForm.cs     окно, хост WebView2, JSON-мост SPA ↔ C#
 │  │  ├─ AppInfo.cs      версия приложения
-│  │  ├─ GitUpdater.cs   проверка обновлений и git pull + пересборка
+│  │  ├─ GitUpdater.cs   обновление git-копии (pull + пересборка)
+│  │  ├─ ReleaseUpdater.cs обновление переносимой сборки из Releases
+│  │  ├─ UpdateService.cs выбор способа обновления
 │  │  └─ SelfTest.cs     диагностический прогон
 │  └─ Core/
 │     ├─ Model/          DTO каталога, плейлиста, видеопотока
