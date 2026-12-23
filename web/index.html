@@ -53,7 +53,7 @@
             </svg>
         </button>
 
-        <button class="app-version" id="appVersion" type="button" title="Проверить обновления">v1.0.1</button>
+        <button class="app-version" id="appVersion" type="button" title="Проверить обновления">v1.1.0</button>
         <button class="update-btn" id="updateBtn" type="button" hidden>Обновить</button>
 
         <div class="window-controls">
@@ -82,6 +82,11 @@
             </span>
         </label>
     </nav>
+
+    <!-- ======================= Фильтры (кнопка «Подобрать») ======================= -->
+    <div class="filterbar" id="filtersRow">
+        <div class="filters__inner" id="filtersInner"></div>
+    </div>
 
     <div class="progress" id="progress" hidden><div class="progress__bar" id="progressBar"></div></div>
 
@@ -129,7 +134,7 @@
                 <div class="stage__spinner" id="spinner" hidden><div class="spinner"></div></div>
 
                 <div class="stage__error" id="stageError" hidden>
-                    <div class="stage__error-title">Не удалось загрузить видео</div>
+                    <div class="stage__error-title" id="stageErrorTitle">Не удалось загрузить видео</div>
                     <div class="stage__error-text" id="stageErrorText"></div>
                     <button class="btn" id="retryBtn" type="button">Повторить</button>
                 </div>
@@ -206,9 +211,33 @@
                 </label>
             </div>
 
-            <section class="player__desc" id="playerDescBlock" hidden>
-                <h2 class="player__desc-title">Описание</h2>
-                <div class="player__desc-text" id="playerDescText"></div>
+            <section class="about" id="playerAbout" hidden>
+                <div class="about__head">
+                    <div class="about__cover" id="aboutCover"></div>
+                    <div class="about__info" id="aboutInfo"></div>
+                </div>
+
+                <section class="about__section" id="playerDescBlock" hidden>
+                    <h2 class="about__title">Описание</h2>
+                    <div class="about__text" id="playerDescText"></div>
+                </section>
+
+                <div class="about__cols">
+                    <section class="about__section" id="aboutRelated" hidden>
+                        <h2 class="about__title">Связанное</h2>
+                        <div class="about__list" id="aboutRelatedList"></div>
+                    </section>
+
+                    <section class="about__section" id="aboutStaff" hidden>
+                        <h2 class="about__title">Авторы</h2>
+                        <div class="about__list" id="aboutStaffList"></div>
+                    </section>
+                </div>
+
+                <section class="about__section" id="aboutChars" hidden>
+                    <h2 class="about__title">Главные герои</h2>
+                    <div class="about__chars" id="aboutCharsList"></div>
+                </section>
             </section>
         </div>
     </main>

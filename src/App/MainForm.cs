@@ -568,6 +568,10 @@ namespace AnimeAgg.App
                         await SearchCatalogAsync(message).ConfigureAwait(true);
                         break;
 
+                    case "catalog.search.extra":
+                        await SearchCatalogExtraAsync(message).ConfigureAwait(true);
+                        break;
+
                     case "player.open":
                         await OpenPlayerAsync(message).ConfigureAwait(true);
                         break;
@@ -872,6 +876,7 @@ namespace AnimeAgg.App
                 { "coverUrl", coverUrl },
                 { "description", session.Description ?? string.Empty },
                 { "embedUrl", session.Info.EmbedUrl ?? string.Empty },
+                { "announcement", session.Info.Announcement },
                 { "isSerial", session.Playlist.IsSerial },
                 { "defaultVkId", session.DefaultVkId },
                 { "seasons", seasons },
@@ -923,6 +928,37 @@ namespace AnimeAgg.App
                 Send(new Dictionary<string, object>
                 {
                     { "type", "player.error" },
+                    { "message", ex.Message }
+                });
+            }
+        }
+
+        private async Task SearchCatalogExtraAsync(Dictionary<string, object> message)
+        {
+            var query = JsonUtil.GetString(message, "query").Trim();
+            if (query.Length < 2)
+            {
+                return;
+            }
+
+            try
+            {
+                var items = await _catalog.SearchAsync(query, CancellationToken.None).ConfigureAwait(true);
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "catalog.search.results" },
+                    { "query", query },
+                    { "extra", true },
+                    { "items", items.Select(ToItemDto).ToList() }
+                });
+            }
+            catch (Exception ex)
+            {
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "catalog.search.error" },
+                    { "query", query },
+                    { "extra", true },
                     { "message", ex.Message }
                 });
             }
@@ -1035,7 +1071,8 @@ namespace AnimeAgg.App
                     { "episode", source.EpisodeLabel },
                     { "status", source.Status },
                     { "year", source.Year },
-                    { "season", source.SeasonLabel }
+                    { "season", source.SeasonLabel },
+                    { "coverUrl", source.CoverUrl }
                 })
                 .ToList();
 

@@ -64,6 +64,10 @@ namespace AnimeAgg.Core.Providers
             new System.Collections.Concurrent.ConcurrentDictionary<string, Playlist>(StringComparer.OrdinalIgnoreCase);
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, KodikClient.KodikSerial> _kodik =
             new System.Collections.Concurrent.ConcurrentDictionary<string, KodikClient.KodikSerial>(StringComparer.OrdinalIgnoreCase);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _detailEmbed =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _fallbackByVk =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public string Id
         {
@@ -340,6 +344,17 @@ namespace AnimeAgg.Core.Providers
         {
             var html = await Http.GetStringAsync(detailUrl, BaseUrl, null, ct).ConfigureAwait(false);
 
+            if (AnnouncementUtil.HasAnnouncementStatus(html))
+            {
+                return new PlaybackInfo
+                {
+                    SourceId = Id,
+                    SiteUrl = detailUrl,
+                    Title = ParseTitle(html),
+                    Announcement = true
+                };
+            }
+
             var loader = Regex.Match(
                 html,
                 @"data-anime-player-loader-url-value=""(?<url>[^""]+)""",
@@ -366,6 +381,18 @@ namespace AnimeAgg.Core.Providers
 
             if (providers.Count > 0)
             {
+                // Встроенный плеер сайта — запасной вариант, если поток не откроется.
+                var fallback = providers.FirstOrDefault(p =>
+                                   string.Equals(p.Slug, "kodik", StringComparison.OrdinalIgnoreCase))
+                               ?? providers.FirstOrDefault(p =>
+                                   string.Equals(p.Slug, "aniboom", StringComparison.OrdinalIgnoreCase))
+                               ?? providers[0];
+
+                if (!string.IsNullOrEmpty(fallback.Url))
+                {
+                    _detailEmbed[detailUrl] = fallback.Url;
+                }
+
                 // Сначала пробуем CVH — он отдаёт прямые потоки, которые играет наш плеер.
                 var cvh = providers.FirstOrDefault(p =>
                     string.Equals(p.Slug, "cvh", StringComparison.OrdinalIgnoreCase));
@@ -383,6 +410,7 @@ namespace AnimeAgg.Core.Providers
                         if (playlist != null && playlist.Items.Count > 0)
                         {
                             _playlists[detailUrl] = playlist;
+                            RegisterFallback(playlist, fallback.Url);
                             return info;
                         }
 
@@ -394,12 +422,6 @@ namespace AnimeAgg.Core.Providers
                 }
 
                 // Иначе — встроенный плеер сайта (Kodik / AniBoom).
-                var fallback = providers.FirstOrDefault(p =>
-                                   string.Equals(p.Slug, "kodik", StringComparison.OrdinalIgnoreCase))
-                               ?? providers.FirstOrDefault(p =>
-                                   string.Equals(p.Slug, "aniboom", StringComparison.OrdinalIgnoreCase))
-                               ?? providers[0];
-
                 if (string.Equals(fallback.Slug, "kodik", StringComparison.OrdinalIgnoreCase))
                 {
                     var kodik = await KodikClient.LoadAsync(fallback.Url, info.Title, ct).ConfigureAwait(false);
@@ -415,7 +437,29 @@ namespace AnimeAgg.Core.Providers
                 return info;
             }
 
-            throw new InvalidOperationException("AnimeGO: у этого тайтла пока нет видео.");
+            if (AnnouncementUtil.HasYoutubeTrailer(html))
+            {
+                info.Announcement = true;
+                return info;
+            }
+
+            throw new InvalidOperationException("AnimeGO: источник не отдал видео для этого тайтла.");
+        }
+
+        private void RegisterFallback(Playlist playlist, string embed)
+        {
+            if (playlist == null || string.IsNullOrEmpty(embed))
+            {
+                return;
+            }
+
+            foreach (var item in playlist.Items)
+            {
+                if (!string.IsNullOrEmpty(item.VkId))
+                {
+                    _fallbackByVk[item.VkId] = embed;
+                }
+            }
         }
 
         private static string ParseTitle(string html)
@@ -563,6 +607,12 @@ namespace AnimeAgg.Core.Providers
             {
                 var kodikPlaylist = BuildKodikPlaylist(kodik, info.Title);
                 _playlists[info.SiteUrl ?? string.Empty] = kodikPlaylist;
+
+                if (_detailEmbed.TryGetValue(info.SiteUrl ?? string.Empty, out var embed))
+                {
+                    RegisterFallback(kodikPlaylist, embed);
+                }
+
                 return kodikPlaylist;
             }
 
@@ -656,6 +706,34 @@ namespace AnimeAgg.Core.Providers
         }
 
         public async Task<VideoSources> GetVideoSourcesAsync(string vkId, CancellationToken ct)
+        {
+            try
+            {
+                var sources = await LoadSourcesAsync(vkId, ct).ConfigureAwait(false);
+                if (sources != null &&
+                    (sources.Qualities.Count > 0 || !string.IsNullOrEmpty(sources.EmbedUrl)))
+                {
+                    return sources;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[animego] sources: " + ex.Message);
+                if (!_fallbackByVk.ContainsKey(vkId))
+                {
+                    throw;
+                }
+            }
+
+            if (_fallbackByVk.TryGetValue(vkId, out var embed))
+            {
+                return new VideoSources { EmbedUrl = embed };
+            }
+
+            return new VideoSources();
+        }
+
+        private async Task<VideoSources> LoadSourcesAsync(string vkId, CancellationToken ct)
         {
             if (KodikClient.IsKodik(vkId))
             {

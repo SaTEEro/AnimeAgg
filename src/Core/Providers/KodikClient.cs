@@ -41,6 +41,8 @@ namespace AnimeAgg.Core.Providers
             public string Id { get; set; }
             public string Title { get; set; }
             public string PageUrl { get; set; }
+            /// <summary>"seria" для серии, "video" для фильма.</summary>
+            public string Type { get; set; } = "seria";
             public int Season { get; set; }
             public string SeasonTitle { get; set; }
             public Dictionary<string, string> Params { get; set; }
@@ -178,11 +180,14 @@ namespace AnimeAgg.Core.Providers
                 return null;
             }
 
+            var type = Regex.Match(html, @"vInfo\.type\s*=\s*'(?<v>[^']+)'").Groups["v"].Value;
+
             var translation = new KodikTranslation
             {
                 Id = Regex.Match(html, @"var\s+translationId\s*=\s*(?<v>\d+)").Groups["v"].Value,
                 Title = Decode(Regex.Match(html, @"var\s+translationTitle\s*=\s*""(?<v>[^""]*)""").Groups["v"].Value),
                 PageUrl = pageUrl,
+                Type = string.IsNullOrEmpty(type) ? "seria" : type,
                 Season = 1,
                 SeasonTitle = "Сезон 1",
                 Params = parameters
@@ -417,6 +422,10 @@ namespace AnimeAgg.Core.Providers
                 return result;
             }
 
+            var ftorType = translation != null && !string.IsNullOrEmpty(translation.Type)
+                ? translation.Type
+                : "seria";
+
             var form = new Dictionary<string, string>
             {
                 { "d", Param(parameters, "d") },
@@ -427,7 +436,7 @@ namespace AnimeAgg.Core.Providers
                 { "ref_sign", Param(parameters, "ref_sign") },
                 { "bad_user", "false" },
                 { "cdn_is_working", "false" },
-                { "type", "seria" },
+                { "type", ftorType },
                 { "id", episodeId },
                 { "hash", episodeHash }
             };

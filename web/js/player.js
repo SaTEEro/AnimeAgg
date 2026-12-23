@@ -23,6 +23,7 @@
     const STORAGE_QUALITY = 'animeagg.quality';
     const STORAGE_VOLUME = 'animeagg.volume';
     const STORAGE_PROGRESS = 'animeagg.progress:';
+    const STORAGE_RESUME = 'animeagg.resume.v1:';
 
     let options = { onBack: function () {}, onSourceChange: function () {} };
     let el = null;
@@ -35,6 +36,7 @@
     let hideTimer = 0;
     let pendingTime = 0;
     let pendingResume = null;
+    let pendingTitleResume = null;
     let lastSave = 0;
     let hls = null;
     let currentQuality = null;
@@ -117,10 +119,25 @@
 
     function hideError() {
         el.stageError.hidden = true;
+        el.stageError.classList.remove('is-notice');
+        el.retryBtn.hidden = false;
+        el.stageErrorTitle.textContent = 'Не удалось загрузить видео';
     }
 
     function showError(message) {
+        el.stageErrorTitle.textContent = 'Не удалось загрузить видео';
         el.stageErrorText.textContent = message || 'Неизвестная ошибка';
+        el.stageError.classList.remove('is-notice');
+        el.retryBtn.hidden = false;
+        el.stageError.hidden = false;
+        showSpinner(false);
+    }
+
+    function showNotice(message) {
+        el.stageErrorTitle.textContent = 'Анонс';
+        el.stageErrorText.textContent = message || 'Добавьте в закладки, чтобы узнать о выходе';
+        el.stageError.classList.add('is-notice');
+        el.retryBtn.hidden = true;
         el.stageError.hidden = false;
         showSpinner(false);
     }
@@ -165,6 +182,17 @@
         return info.episodes.reduce((max, episode) => Math.max(max, Number(episode.episode) || 0), 0);
     }
 
+    function markEpisodeWatched() {
+        if (!window.AppBookmarks) {
+            return;
+        }
+
+        const id = bookmarkId();
+        if (id) {
+            window.AppBookmarks.watched(id, currentEpisode);
+        }
+    }
+
     function updateBookmarkUi() {
         if (!el || !el.bmBtn) {
             return;
@@ -182,6 +210,55 @@
     function progressKey() {
         const site = info && info.siteUrl ? info.siteUrl : '';
         return STORAGE_PROGRESS + site + '|' + currentSeason + '|' + currentEpisode;
+    }
+
+    /// Ключ «где остановился пользователь» — по названию, общий для всех источников тайтла.
+    function resumeKey() {
+        const title = (request && request.item && request.item.title) ||
+            (info && info.title) ||
+            '';
+
+        const key = window.AppBookmarks && window.AppBookmarks.normalize
+            ? window.AppBookmarks.normalize(title)
+            : String(title).trim().toLowerCase();
+
+        return key ? STORAGE_RESUME + key : '';
+    }
+
+    function loadTitleResume() {
+        const key = resumeKey();
+        if (!key) {
+            return null;
+        }
+
+        try {
+            const data = JSON.parse(localStorage.getItem(key) || 'null');
+            if (!data || !Number.isFinite(Number(data.e))) {
+                return null;
+            }
+
+            return data;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function saveTitleResume(time) {
+        const key = resumeKey();
+        if (!key) {
+            return;
+        }
+
+        try {
+            localStorage.setItem(key, JSON.stringify({
+                s: currentSeason,
+                e: currentEpisode,
+                t: Math.max(0, Math.round(Number(time) || 0)),
+                at: Date.now()
+            }));
+        } catch (error) {
+            /* noop */
+        }
     }
 
     function loadProgress() {
@@ -227,6 +304,7 @@
             const time = el.video.currentTime;
             if (!Number.isFinite(time) || time < 5) {
                 localStorage.removeItem(progressKey());
+                saveTitleResume(0);
                 return;
             }
 
@@ -235,6 +313,14 @@
                 d: Math.round(duration),
                 at: now
             }));
+
+            // Запоминаем, на какой серии и моменте остановился пользователь.
+            saveTitleResume(time);
+
+            // Досмотрел до конца — серия считается просмотренной.
+            if (time / duration >= 0.9) {
+                markEpisodeWatched();
+            }
         } catch (error) {
             /* noop */
         }
@@ -350,10 +436,6 @@
         currentVkId = voice.vkId;
         pendingAutoplay = autoplay;
 
-        if (window.AppBookmarks) {
-            window.AppBookmarks.watched(bookmarkId(), currentEpisode);
-        }
-
         if (isEmbedMode()) {
             // Встроенный плеер источника: идентификатор серии — это адрес embed.
             showSpinner(false);
@@ -372,8 +454,24 @@
 
         cacheId = '';
         updateCacheBadge(null);
-        pendingResume = autoplay ? loadProgress() : null;
+        pendingResume = resolveResume();
         requestSources(voice.vkId, autoplay);
+    }
+
+    /// Позиция для продолжения: своя отметка серии, иначе — где остановились в тайтле.
+    function resolveResume() {
+        const saved = loadProgress();
+        if (saved && Number(saved.t) > 0) {
+            return saved;
+        }
+
+        const resume = pendingTitleResume;
+        pendingTitleResume = null;
+        if (!resume || Number(resume.s) !== currentSeason || Number(resume.e) !== currentEpisode) {
+            return null;
+        }
+
+        return Number(resume.t) > 0 ? { t: Number(resume.t) } : null;
     }
 
     function dropCurrentMedia() {
@@ -840,6 +938,7 @@
         });
 
         el.video.addEventListener('ended', () => {
+            markEpisodeWatched();
             saveProgress(true);
             const position = episodePosition();
             if (position.index >= 0 && position.index < position.total - 1) {
@@ -917,6 +1016,266 @@
         Bridge.send('window.fullscreen', { on: on });
     }
 
+    /* ------------------------- Страница тайтла (Shikimori) ------------------------- */
+
+    const ABOUT_KINDS = {
+        tv: 'ТВ',
+        movie: 'Фильм',
+        ova: 'OVA',
+        ona: 'ONA',
+        special: 'Спешл'
+    };
+
+    let aboutCoverTimer = 0;
+
+    function clearAbout() {
+        if (!el.about) {
+            return;
+        }
+
+        clearInterval(aboutCoverTimer);
+        aboutCoverTimer = 0;
+        el.about.hidden = true;
+
+        [el.aboutCover, el.aboutInfo, el.aboutRelatedList, el.aboutStaffList, el.aboutCharsList]
+            .forEach((node) => {
+                if (node) {
+                    node.innerHTML = '';
+                }
+            });
+
+        [el.aboutRelated, el.aboutStaff, el.aboutChars].forEach((node) => {
+            if (node) {
+                node.hidden = true;
+            }
+        });
+
+        if (el.descBlock) {
+            el.descBlock.hidden = true;
+        }
+
+        if (el.descText) {
+            el.descText.textContent = '';
+        }
+    }
+
+    function aboutCovers() {
+        const covers = [];
+        const push = (url) => {
+            const value = String(url || '').trim();
+            if (value && covers.indexOf(value) < 0) {
+                covers.push(value);
+            }
+        };
+
+        if (request && request.item) {
+            push(request.item.coverUrl);
+            (request.item.sources || []).forEach((source) => push(source.coverUrl));
+        }
+
+        (request && request.sources || []).forEach((source) => push(source.coverUrl));
+        return covers;
+    }
+
+    function renderAboutCover() {
+        if (!el.aboutCover) {
+            return;
+        }
+
+        const covers = aboutCovers();
+        el.aboutCover.innerHTML = '';
+        clearInterval(aboutCoverTimer);
+        aboutCoverTimer = 0;
+
+        if (covers.length === 0) {
+            return;
+        }
+
+        const img = document.createElement('img');
+        img.className = 'about__cover-img';
+        img.src = covers[0];
+        img.alt = info && info.title ? info.title : '';
+        el.aboutCover.appendChild(img);
+
+        if (covers.length > 1) {
+            let index = 0;
+            aboutCoverTimer = setInterval(() => {
+                if (!el.about || el.about.hidden) {
+                    return;
+                }
+
+                index = (index + 1) % covers.length;
+                img.style.opacity = '0';
+                setTimeout(() => {
+                    img.src = covers[index];
+                    img.style.opacity = '1';
+                }, 220);
+            }, 4000);
+        }
+    }
+
+    function renderAboutInfo(meta) {
+        if (!el.aboutInfo) {
+            return;
+        }
+
+        el.aboutInfo.innerHTML = meta && window.AppShiki && window.AppShiki.infoHtml
+            ? window.AppShiki.infoHtml(meta)
+            : '';
+    }
+
+    function renderAboutPage(page) {
+        if (!page) {
+            return;
+        }
+
+        if (el.aboutRelated && el.aboutRelatedList) {
+            el.aboutRelatedList.innerHTML = '';
+            el.aboutRelated.hidden = !(page.related && page.related.length > 0);
+
+            (page.related || []).forEach((item) => {
+                const row = document.createElement('div');
+                row.className = 'about-row';
+
+                const img = document.createElement('img');
+                img.className = 'about-row__img';
+                img.src = item.image || '';
+                img.alt = '';
+
+                const body = document.createElement('div');
+                body.className = 'about-row__body';
+
+                const title = document.createElement('div');
+                title.className = 'about-row__title';
+                title.textContent = item.title;
+
+                const meta = document.createElement('div');
+                meta.className = 'about-row__meta';
+                meta.textContent = [item.relation, ABOUT_KINDS[item.kind] || item.kind, item.year]
+                    .filter(Boolean).join(' · ');
+
+                body.appendChild(title);
+                body.appendChild(meta);
+                row.appendChild(img);
+                row.appendChild(body);
+                el.aboutRelatedList.appendChild(row);
+            });
+        }
+
+        if (el.aboutStaff && el.aboutStaffList) {
+            el.aboutStaffList.innerHTML = '';
+            el.aboutStaff.hidden = !(page.staff && page.staff.length > 0);
+
+            (page.staff || []).forEach((person) => {
+                const row = document.createElement('div');
+                row.className = 'about-row';
+
+                const img = document.createElement('img');
+                img.className = 'about-row__img about-row__img--person';
+                img.src = person.image || '';
+                img.alt = '';
+
+                const body = document.createElement('div');
+                body.className = 'about-row__body';
+
+                const name = document.createElement('div');
+                name.className = 'about-row__title';
+                name.textContent = person.name;
+
+                const role = document.createElement('div');
+                role.className = 'about-row__meta';
+                role.textContent = person.role || '';
+
+                body.appendChild(name);
+                body.appendChild(role);
+                row.appendChild(img);
+                row.appendChild(body);
+                el.aboutStaffList.appendChild(row);
+            });
+        }
+
+        if (el.aboutChars && el.aboutCharsList) {
+            el.aboutCharsList.innerHTML = '';
+            el.aboutChars.hidden = !(page.characters && page.characters.length > 0);
+
+            (page.characters || []).forEach((character) => {
+                const card = document.createElement('div');
+                card.className = 'about-char';
+
+                const img = document.createElement('img');
+                img.className = 'about-char__img';
+                img.src = character.image || '';
+                img.alt = '';
+
+                const name = document.createElement('div');
+                name.className = 'about-char__name';
+                name.textContent = character.name;
+
+                card.appendChild(img);
+                card.appendChild(name);
+                el.aboutCharsList.appendChild(card);
+            });
+        }
+    }
+
+    function renderAbout() {
+        if (!el.about || !info) {
+            return;
+        }
+
+        el.about.hidden = false;
+        renderAboutCover();
+
+        if (!window.AppShiki) {
+            return;
+        }
+
+        const title = info.title;
+        const applyMeta = () => {
+            const meta = window.AppShiki.get(title);
+            if (!meta) {
+                return false;
+            }
+
+            renderAboutInfo(meta);
+
+            if (meta.image && el.aboutCover && !el.aboutCover.querySelector('img')) {
+                const img = document.createElement('img');
+                img.className = 'about__cover-img';
+                img.src = meta.image;
+                img.alt = title;
+                el.aboutCover.appendChild(img);
+            }
+
+            window.AppShiki.loadPage(title, (page) => {
+                if (info && info.title === title) {
+                    renderAboutPage(page);
+                }
+            });
+            return true;
+        };
+
+        if (!applyMeta()) {
+            window.AppShiki.ensure([title]);
+            let tries = 8;
+            const waitMeta = () => {
+                if (!info || info.title !== title) {
+                    return;
+                }
+
+                if (applyMeta()) {
+                    return;
+                }
+
+                if (tries-- > 0) {
+                    setTimeout(waitMeta, 1200);
+                }
+            };
+
+            waitMeta();
+        }
+    }
+
     const PlayerView = {
         init(customOptions) {
             options = Object.assign(options, customOptions || {});
@@ -927,6 +1286,7 @@
                 embedFrame: document.getElementById('embedFrame'),
                 spinner: document.getElementById('spinner'),
                 stageError: document.getElementById('stageError'),
+                stageErrorTitle: document.getElementById('stageErrorTitle'),
                 stageErrorText: document.getElementById('stageErrorText'),
                 retryBtn: document.getElementById('retryBtn'),
                 controls: document.getElementById('controls'),
@@ -953,7 +1313,16 @@
                 bmBtn: document.getElementById('bmBtn'),
                 cacheBadge: document.getElementById('cacheBadge'),
                 descBlock: document.getElementById('playerDescBlock'),
-                descText: document.getElementById('playerDescText')
+                descText: document.getElementById('playerDescText'),
+                about: document.getElementById('playerAbout'),
+                aboutCover: document.getElementById('aboutCover'),
+                aboutInfo: document.getElementById('aboutInfo'),
+                aboutRelated: document.getElementById('aboutRelated'),
+                aboutRelatedList: document.getElementById('aboutRelatedList'),
+                aboutStaff: document.getElementById('aboutStaff'),
+                aboutStaffList: document.getElementById('aboutStaffList'),
+                aboutChars: document.getElementById('aboutChars'),
+                aboutCharsList: document.getElementById('aboutCharsList')
             };
 
             el.playBtn.innerHTML = ICONS.play;
@@ -1020,7 +1389,10 @@
             currentSeason = 1;
             currentEpisode = 1;
             pendingResume = null;
+            pendingTitleResume = null;
             lastSave = 0;
+
+            clearAbout();
             currentQuality = null;
             playingLocal = false;
 
@@ -1031,6 +1403,7 @@
             el.descText.textContent = '';
 
             document.body.classList.remove('is-embed');
+            document.body.classList.remove('is-announcement');
             el.embedFrame.hidden = true;
             el.embedFrame.src = 'about:blank';
 
@@ -1074,13 +1447,49 @@
             info = message;
             el.title.textContent = info.title || 'Без названия';
             updateBookmarkUi();
+            renderAbout();
 
-            const description = (info.description || '').trim();
-            el.descText.textContent = description;
-            el.descBlock.hidden = description.length === 0;
+            const applyDescription = (text) => {
+                const value = String(text || '').trim();
+                el.descText.textContent = value;
+                el.descBlock.hidden = value.length === 0;
+            };
+
+            let description = (info.description || '').trim();
+
+            // Описание берём с Shikimori, если тайтл там найден.
+            if (window.AppShiki) {
+                const cached = window.AppShiki.description(info.title);
+                if (cached) {
+                    description = cached;
+                } else {
+                    const title = info.title;
+                    window.AppShiki.loadDescription(title, (text) => {
+                        if (text && info && info.title === title) {
+                            applyDescription(text);
+                        }
+                    });
+                }
+            }
+
+            applyDescription(description);
 
             const embed = !!info.embedUrl;
             document.body.classList.toggle('is-embed', embed);
+
+            const announcement = !!info.announcement;
+            document.body.classList.toggle('is-announcement', announcement);
+
+            if (announcement) {
+                el.video.pause();
+                el.video.removeAttribute('src');
+                el.video.load();
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+                el.sub.textContent = [info.sourceName, 'анонс'].filter(Boolean).join(' · ');
+                showNotice('Добавьте в закладки, чтобы узнать о выходе');
+                return;
+            }
 
             if (embed) {
                 el.video.pause();
@@ -1111,8 +1520,21 @@
 
             notifyReady();
 
-            currentSeason = info.episodes[0].season;
-            currentEpisode = info.episodes[0].episode;
+            // Возвращаемся на серию и момент, где пользователь остановился.
+            const resume = loadTitleResume();
+            let target = info.episodes[0];
+            if (resume) {
+                const found = info.episodes.find((episode) =>
+                    Number(episode.season) === Number(resume.s) &&
+                    Number(episode.episode) === Number(resume.e));
+                if (found) {
+                    target = found;
+                }
+            }
+
+            pendingTitleResume = resume;
+            currentSeason = target.season;
+            currentEpisode = target.episode;
 
             renderSeasons();
             renderEpisodes();
@@ -1125,11 +1547,13 @@
             }
 
             if (message.embedUrl) {
+                document.body.classList.remove('is-announcement');
                 document.body.classList.add('is-embed');
                 el.embedFrame.src = message.embedUrl;
                 el.embedFrame.hidden = false;
                 showSpinner(false);
                 hideError();
+                notifyReady();
                 return;
             }
 
@@ -1144,6 +1568,8 @@
                 notifyFailure(text);
                 return;
             }
+
+            document.body.classList.remove('is-announcement');
 
             const selected = applyQualities();
             currentQuality = selected;
@@ -1260,6 +1686,7 @@
             cacheId = '';
             updateCacheBadge(null);
             saveProgress(true);
+            clearAbout();
             el.video.pause();
             el.video.removeAttribute('src');
             el.video.load();

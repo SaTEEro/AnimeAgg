@@ -90,6 +90,9 @@ namespace AnimeAgg.Core.Model
         /// плеер сайта в iframe вместо собственного видеоплеера.
         /// </summary>
         public string EmbedUrl { get; set; }
+
+        /// <summary>Тайтл ещё не вышел (анонс) — видео пока нет.</summary>
+        public bool Announcement { get; set; }
     }
 
     public sealed class PlaylistItem
