@@ -102,8 +102,12 @@ AnimeAgg $version.
 
 [IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding($true)))
 
-$existing = & gh release view $tag 2>$null
-if ($LASTEXITCODE -eq 0) {
+$ErrorActionPreference = 'Continue'
+& gh release view $tag 2>&1 | Out-Null
+$exists = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
+
+if ($exists) {
     Write-Host "Релиз $tag уже есть — обновляю архив..."
     & gh release upload $tag $zip --clobber
 } else {
