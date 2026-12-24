@@ -1256,7 +1256,10 @@
         };
 
         if (!applyMeta()) {
-            window.AppShiki.ensure([title]);
+            window.AppShiki.ensure([(request && request.item) || {
+                title: title,
+                sources: (request && request.sources) || []
+            }]);
             let tries = 8;
             const waitMeta = () => {
                 if (!info || info.title !== title) {
@@ -1382,6 +1385,10 @@
         },
 
         open(nextRequest) {
+            if (info) {
+                saveProgress(true);
+            }
+
             request = nextRequest;
             info = null;
             qualities = [];
@@ -1674,6 +1681,12 @@
             }
 
             updateCacheBadge(null);
+        },
+
+        pause() {
+            if (el && el.video && !el.video.paused) {
+                el.video.pause();
+            }
         },
 
         reset() {
