@@ -88,8 +88,14 @@ if ($NoPublish) {
     return
 }
 
+$versionNotes = Join-Path $root "release-notes\$version.md"
 $notesPath = Join-Path $dist "notes-$version.md"
-$notes = @"
+
+if (Test-Path $versionNotes) {
+    $notes = [IO.File]::ReadAllText($versionNotes, [Text.Encoding]::UTF8)
+    $notesPath = $versionNotes
+} else {
+    $notes = @"
 AnimeAgg $version.
 
 Переносимая сборка для Windows 10/11 x64.
@@ -100,7 +106,8 @@ AnimeAgg $version.
 В этой версии встроено автообновление: приложение проверяет последний релиз GitHub и по кнопке «Обновить» скачивает и устанавливает новый архив. Git не требуется.
 "@
 
-[IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText($notesPath, $notes, (New-Object Text.UTF8Encoding($true)))
+}
 
 $ErrorActionPreference = 'Continue'
 & gh release view $tag 2>&1 | Out-Null
