@@ -115,8 +115,9 @@ $exists = $LASTEXITCODE -eq 0
 $ErrorActionPreference = 'Stop'
 
 if ($exists) {
-    Write-Host "Релиз $tag уже есть — обновляю архив..."
+    Write-Host "Релиз $tag уже есть — обновляю архив и описание..."
     & gh release upload $tag $zip --clobber
+    & gh release edit $tag --notes-file $notesPath
 } else {
     Write-Host "Создаю релиз $tag..."
     & gh release create $tag $zip --title "AnimeAgg $version" --notes-file $notesPath --verify-tag --latest

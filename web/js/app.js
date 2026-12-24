@@ -1992,6 +1992,34 @@
         renderGrid();
     }
 
+    function filterTitleMatches(title, value) {
+        if (value === title) {
+            return true;
+        }
+
+        // Короткие названия сравниваем только целиком: иначе «ре» из списка
+        // Shikimori совпадает с «Кресло», «Псайрен» и половиной каталога.
+        if (value.length < 4 || title.length < 4) {
+            return false;
+        }
+
+        // «Блич» / «Блич: ...» — короткое название может быть началом.
+        if (title.indexOf(value) === 0 || value.indexOf(title) === 0) {
+            return true;
+        }
+
+        if (value.length < 6 || title.length < 6) {
+            return false;
+        }
+
+        if (Math.abs(title.length - value.length) > 32) {
+            return false;
+        }
+
+        // Совпадение целыми словами, а не случайной подстрокой внутри слова.
+        return (' ' + title + ' ').indexOf(' ' + value + ' ') >= 0;
+    }
+
     function matchFilterItems(items) {
         if (!state.filters.titlesReady) {
             return;
@@ -2010,9 +2038,20 @@
             }
 
             const title = normalize(item.title);
-            const hit = titles.some((value) => value === title ||
-                (value.length >= 4 && title.indexOf(value) >= 0 && title.length - value.length <= 24));
+            const meta = Shiki.get(item.title);
 
+            // Если метаданные уже есть — доверяем им больше, чем названию.
+            if (meta) {
+                if (!matchesFilters(item)) {
+                    return;
+                }
+
+                known.add(item.id);
+                state.filters.results.push(item);
+                return;
+            }
+
+            const hit = titles.some((value) => filterTitleMatches(title, value));
             if (hit) {
                 known.add(item.id);
                 state.filters.results.push(item);
