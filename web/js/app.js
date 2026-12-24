@@ -418,14 +418,24 @@
                 }
             });
 
+            const episodes = Number(detail.episodes) || 0;
+            let episodesAired = Number(detail.episodes_aired) || 0;
+
+            // Shikimori иногда отстаёт с episodes_aired даже у завершённого
+            // тайтла (например, «Кресло-танк»: 12 серий, 11/12). Если статус
+            // released — все заявленные серии уже вышли.
+            if (detail.status === 'released' && episodes > 0 && episodesAired < episodes) {
+                episodesAired = episodes;
+            }
+
             return {
                 id: detail.id,
                 name: detail.name || '',
                 russian: detail.russian || '',
                 kind: detail.kind || '',
                 status: detail.status || '',
-                episodes: Number(detail.episodes) || 0,
-                episodesAired: Number(detail.episodes_aired) || 0,
+                episodes: episodes,
+                episodesAired: episodesAired,
                 duration: Number(detail.duration) || 0,
                 rating: detail.rating || '',
                 score: Number(detail.score) || 0,
@@ -1879,15 +1889,14 @@
             return;
         }
 
-        if (state.mode !== 'catalog' && state.mode !== 'search') {
+        if (state.mode !== 'catalog' && state.mode !== 'search' && state.mode !== 'bookmarks') {
             state.mode = 'catalog';
             document.body.classList.remove('is-bookmarks');
         }
 
-        // Во время поиска фильтры применяются к уже найденным результатам,
-        // а не запускают повторный обход всего каталога. Новые результаты
-        // поиска будут добавляться в ленту по мере поступления.
-        if (state.mode === 'search') {
+        // Во время поиска и в закладках фильтры применяются к уже найденным
+        // результатам, а не запускают повторный обход всего каталога.
+        if (state.mode === 'search' || state.mode === 'bookmarks') {
             state.filters.results = [];
             state.filters.loading = false;
             state.filters.fullLoaded = false;
@@ -2002,7 +2011,7 @@
 
             const title = normalize(item.title);
             const hit = titles.some((value) => value === title ||
-                (title.indexOf(value) >= 0 && title.length - value.length <= 24));
+                (value.length >= 4 && title.indexOf(value) >= 0 && title.length - value.length <= 24));
 
             if (hit) {
                 known.add(item.id);
@@ -2049,20 +2058,35 @@
                 genreOptions = list;
                 renderFilters();
             });
-            Shiki.ensure(state.mode === 'search' ? state.search.items : (sec() ? sec().items : []));
+            const metaItems = state.mode === 'search'
+                ? state.search.items
+                : (state.mode === 'bookmarks' ? bookmarkItems() : (sec() ? sec().items : []));
+            Shiki.ensure(metaItems);
         }
 
         renderTabs();
         renderGrid();
     }
 
+    function clearFilterState() {
+        const f = state.filters;
+        f.kind = '';
+        f.status = '';
+        f.rating = '';
+        f.year = '';
+        f.score = 0;
+        f.genres = [];
+        f.titles = null;
+        f.titlesReady = false;
+        f.results = [];
+        f.loading = false;
+        f.page = 0;
+        f.total = 0;
+        f.fullLoaded = false;
+    }
+
     function resetFilters() {
-        state.filters.kind = '';
-        state.filters.status = '';
-        state.filters.rating = '';
-        state.filters.year = '';
-        state.filters.score = 0;
-        state.filters.genres = [];
+        clearFilterState();
         renderFilters();
         applyFilters();
     }
@@ -2104,6 +2128,21 @@
         return kind !== 'movie';
     }
 
+    function matchesItemQuery(item, rawQuery) {
+        const query = normalize(rawQuery);
+        if (!query) {
+            return true;
+        }
+
+        if (normalize(item.title).indexOf(query) >= 0) {
+            return true;
+        }
+
+        return (item.sources || []).some((source) =>
+            normalize(source.sourceName).indexOf(query) >= 0 ||
+            normalize(source.episode).indexOf(query) >= 0);
+    }
+
     function getFiltered() {
         const sourceOk = (item) => state.activeSource === 'all' ||
             item.sources.some((source) => source.sourceId === state.activeSource);
@@ -2122,7 +2161,9 @@
         }
 
         if (state.mode === 'bookmarks') {
-            return bookmarkItems().filter(accept);
+            return bookmarkItems()
+                .filter(accept)
+                .filter((item) => matchesItemQuery(item, state.query));
         }
 
         const section = sec();
@@ -2130,24 +2171,7 @@
             return [];
         }
 
-        const query = normalize(state.query);
-
-        return section.items.filter((item) => {
-            if (!accept(item)) {
-                return false;
-            }
-
-            if (!query) {
-                return true;
-            }
-
-            if (normalize(item.title).indexOf(query) >= 0) {
-                return true;
-            }
-
-            return item.sources.some((source) =>
-                normalize(source.sourceName).indexOf(query) >= 0 || normalize(source.episode).indexOf(query) >= 0);
-        });
+        return section.items.filter((item) => accept(item) && matchesItemQuery(item, state.query));
     }
 
     function createCard(item) {
@@ -2262,9 +2286,12 @@
         const genres = (meta.genres || []);
         const themes = (meta.themes || []);
 
-        const episodes = meta.episodesAired > 0 && meta.episodes > 0 && meta.episodesAired < meta.episodes
-            ? meta.episodesAired + ' / ' + meta.episodes
-            : (meta.episodes > 0 ? String(meta.episodes) : (meta.episodesAired > 0 ? String(meta.episodesAired) : ''));
+        const aired = meta.status === 'released' && meta.episodes > 0
+            ? meta.episodes
+            : meta.episodesAired;
+        const episodes = aired > 0 && meta.episodes > 0 && aired < meta.episodes
+            ? aired + ' / ' + meta.episodes
+            : (meta.episodes > 0 ? String(meta.episodes) : (aired > 0 ? String(aired) : ''));
         const nextEpisode = meta.status === 'ongoing' ? shortDateTime(meta.nextEpisodeAt) : '';
 
         const row = (label, value) => value
@@ -2633,7 +2660,9 @@
 
         if (state.mode === 'bookmarks') {
             const list = bookmarkItems();
-            el.meta.textContent = 'Закладки: ' + list.length + ' ' +
+            const shown = filtered.length;
+            const narrowed = state.query || filtersActive();
+            el.meta.textContent = 'Закладки: ' + (narrowed ? shown + ' из ' + list.length : list.length) + ' ' +
                 pluralize(list.length, 'тайтл', 'тайтла', 'тайтлов');
         } else if (state.mode === 'search') {
             const total = state.search.items.length;
@@ -2672,7 +2701,9 @@
         el.empty.hidden = !(state.loaded && filtered.length === 0 && !state.search.loading && !filtering);
 
         if (!el.empty.hidden && state.mode === 'bookmarks') {
-            el.emptyText.textContent = 'Добавляйте тайтлы в закладки кнопкой на карточке или в плеере.';
+            el.emptyText.textContent = state.query || filtersActive()
+                ? 'В закладках ничего не найдено — измените запрос или фильтры.'
+                : 'Добавляйте тайтлы в закладки кнопкой на карточке или в плеере.';
         } else if (!el.empty.hidden && filtersActive()) {
             el.emptyText.textContent = 'Под эти фильтры ничего не подошло — попробуйте их изменить.';
         }
@@ -3039,7 +3070,14 @@
         activateTab('home');
     }
 
-    function enterBookmarks() {
+    function enterBookmarks(resetFiltersOnEnter) {
+        if (resetFiltersOnEnter) {
+            clearFilterState();
+            if (state.filters.open) {
+                renderFilters();
+            }
+        }
+
         clearSearchInput();
 
         const current = sec();
@@ -3066,12 +3104,15 @@
             return;
         }
 
+        const resetBookmarkFilters = sectionId === BOOKMARK_SECTION &&
+            (state.activeTabId !== 'home' || state.mode !== 'bookmarks');
+
         if (state.activeTabId !== 'home') {
             activateTab('home');
         }
 
         if (sectionId === BOOKMARK_SECTION) {
-            enterBookmarks();
+            enterBookmarks(resetBookmarkFilters);
             return;
         }
 
@@ -3282,10 +3323,14 @@
 
     function clearSearchInput() {
         clearTimeout(searchTimer);
+        const wasBookmarks = state.mode === 'bookmarks';
         el.search.value = '';
         el.searchClear.hidden = true;
         state.query = '';
-        exitSearch();
+
+        if (!wasBookmarks) {
+            exitSearch();
+        }
     }
 
     /* ------------------------- События UI ------------------------- */
@@ -3407,6 +3452,14 @@
             const query = el.search.value.trim();
             el.searchClear.hidden = !el.search.value;
 
+            if (state.mode === 'bookmarks') {
+                state.query = query;
+                renderGrid();
+                updateMeta();
+                updateProgress();
+                return;
+            }
+
             if (query.length < 2) {
                 clearTimeout(searchTimer);
                 state.query = query;
@@ -3433,6 +3486,13 @@
             if (event.key === 'Escape') {
                 clearSearchInput();
 
+                if (state.mode === 'bookmarks') {
+                    renderGrid();
+                    updateMeta();
+                    updateProgress();
+                    return;
+                }
+
                 if (filtersActive()) {
                     applyFilters();
                     return;
@@ -3447,6 +3507,14 @@
 
         el.searchClear.addEventListener('click', () => {
             clearSearchInput();
+
+            if (state.mode === 'bookmarks') {
+                renderGrid();
+                updateMeta();
+                updateProgress();
+                el.search.focus();
+                return;
+            }
 
             if (filtersActive()) {
                 applyFilters();
