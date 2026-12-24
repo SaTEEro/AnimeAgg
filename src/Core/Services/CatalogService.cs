@@ -57,6 +57,7 @@ namespace AnimeAgg.Core.Services
         private string _currentSectionId;
         private int _generation;
         private bool _busy;
+        private int _pendingMore;
         private readonly object _searchLock = new object();
         private readonly Dictionary<string, SearchCacheEntry> _searchCache =
             new Dictionary<string, SearchCacheEntry>(StringComparer.OrdinalIgnoreCase);
@@ -105,6 +106,7 @@ namespace AnimeAgg.Core.Services
                 _cts = new CancellationTokenSource();
                 token = _cts.Token;
                 generation = ++_generation;
+                _pendingMore = 0;
                 _busy = true;
             }
 
@@ -114,14 +116,32 @@ namespace AnimeAgg.Core.Services
         /// <summary>Догружает следующую страницу активного раздела.</summary>
         public void LoadMore()
         {
+            LoadMore(1);
+        }
+
+        /// <summary>
+        /// Догружает сразу несколько следующих страниц (для фильтра по всему
+        /// каталогу). Страницы качаются параллельно, склейка идёт по порядку.
+        /// </summary>
+        public void LoadMore(int count)
+        {
             SectionState state;
             CancellationToken token;
             int generation;
+            int firstPage;
+            int lastPage;
+
+            count = Math.Max(1, Math.Min(6, count));
 
             lock (_sync)
             {
                 if (_busy || string.IsNullOrEmpty(_currentSectionId))
                 {
+                    if (_busy)
+                    {
+                        _pendingMore = Math.Max(_pendingMore, count);
+                    }
+
                     return;
                 }
 
@@ -142,10 +162,18 @@ namespace AnimeAgg.Core.Services
 
                 token = _cts.Token;
                 generation = _generation;
+                firstPage = state.NextPage;
+                lastPage = Math.Min(state.TotalPages, firstPage + count - 1);
                 _busy = true;
             }
 
-            Task.Run(() => LoadPageCoreAsync(state, state.NextPage, false, generation, token));
+            if (lastPage <= firstPage)
+            {
+                Task.Run(() => LoadPageCoreAsync(state, firstPage, false, generation, token));
+                return;
+            }
+
+            Task.Run(() => LoadPagesCoreAsync(state, firstPage, lastPage, generation, token));
         }
 
         public void Cancel()
@@ -359,7 +387,7 @@ namespace AnimeAgg.Core.Services
                     HasMore = hasMore
                 });
 
-                WriteCache(state);
+                WriteCacheIfDue(state);
             }
             catch (OperationCanceledException)
             {
@@ -374,14 +402,141 @@ namespace AnimeAgg.Core.Services
             }
             finally
             {
+                var nextCount = 0;
                 lock (_sync)
                 {
                     if (generation == _generation)
                     {
                         _busy = false;
+                        if (_pendingMore > 0)
+                        {
+                            nextCount = _pendingMore;
+                            _pendingMore = 0;
+                        }
                     }
                 }
+
+                if (nextCount > 0)
+                {
+                    LoadMore(nextCount);
+                }
             }
+        }
+
+        private async Task LoadPagesCoreAsync(
+            SectionState state,
+            int firstPage,
+            int lastPage,
+            int generation,
+            CancellationToken ct)
+        {
+            try
+            {
+                if (_providers.Any(p => string.Equals(p.Id, "dreamerscast", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Status?.Invoke(new CatalogStatusInfo
+                    {
+                        SectionId = state.Section.Id,
+                        Message = "Загружаем каталог источников…",
+                        Busy = true
+                    });
+                }
+
+                var pageNumbers = Enumerable.Range(firstPage, lastPage - firstPage + 1).ToList();
+                var tasks = pageNumbers
+                    .Select(page => LoadProviderPagesAsync(state.Section, page, ct))
+                    .ToList();
+                var pages = await Task.WhenAll(tasks).ConfigureAwait(false);
+
+                if (generation != _generation || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                var totalPages = 1;
+                var merged = new List<AggregatedTitle>();
+
+                for (var i = 0; i < pageNumbers.Count; i++)
+                {
+                    foreach (var result in pages[i])
+                    {
+                        if (result == null)
+                        {
+                            continue;
+                        }
+
+                        totalPages = Math.Max(totalPages, Math.Max(result.TotalPages, pageNumbers[i]));
+
+                        foreach (var item in Merge(state, result.Items))
+                        {
+                            if (!merged.Contains(item))
+                            {
+                                merged.Add(item);
+                            }
+                        }
+                    }
+                }
+
+                totalPages = Math.Max(totalPages, lastPage);
+                state.TotalPages = totalPages;
+                state.NextPage = lastPage + 1;
+                state.SavedAt = DateTime.UtcNow;
+
+                PageLoaded?.Invoke(new CatalogPageInfo
+                {
+                    SectionId = state.Section.Id,
+                    Page = lastPage,
+                    TotalPages = totalPages,
+                    Items = merged,
+                    HasMore = lastPage < totalPages
+                });
+
+                WriteCacheIfDue(state);
+            }
+            catch (OperationCanceledException)
+            {
+                // переключили раздел
+            }
+            catch (Exception ex)
+            {
+                if (generation == _generation)
+                {
+                    Failed?.Invoke(Describe(ex));
+                }
+            }
+            finally
+            {
+                var nextCount = 0;
+                lock (_sync)
+                {
+                    if (generation == _generation)
+                    {
+                        _busy = false;
+                        if (_pendingMore > 0)
+                        {
+                            nextCount = _pendingMore;
+                            _pendingMore = 0;
+                        }
+                    }
+                }
+
+                if (nextCount > 0)
+                {
+                    LoadMore(nextCount);
+                }
+            }
+        }
+
+        private async Task<CatalogPageResult[]> LoadProviderPagesAsync(
+            CatalogSection section,
+            int page,
+            CancellationToken ct)
+        {
+            var tasks = _providers
+                .Select(provider => LoadProviderPageAsync(provider, section, page, ct))
+                .ToList();
+
+            return await Task.WhenAll(tasks).ConfigureAwait(false);
         }
 
         private static async Task<CatalogPageResult> LoadProviderPageAsync(
@@ -428,6 +583,7 @@ namespace AnimeAgg.Core.Services
         {
             state.Items.Clear();
             state.Index.Clear();
+            state.FuzzyIndex.Clear();
             state.NextPage = 1;
             state.TotalPages = 1;
             state.SavedAt = DateTime.MinValue;
@@ -471,6 +627,15 @@ namespace AnimeAgg.Core.Services
                     };
                     state.Index[key] = aggregated;
                     state.Items.Add(aggregated);
+
+                    var fuzzyKey = FuzzyKey(key);
+                    if (!state.FuzzyIndex.TryGetValue(fuzzyKey, out var bucket))
+                    {
+                        bucket = new List<AggregatedTitle>();
+                        state.FuzzyIndex[fuzzyKey] = bucket;
+                    }
+
+                    bucket.Add(aggregated);
                 }
                 else
                 {
@@ -515,7 +680,12 @@ namespace AnimeAgg.Core.Services
                 return null;
             }
 
-            foreach (var candidate in state.Items)
+            if (!state.FuzzyIndex.TryGetValue(FuzzyKey(normalizedTitle), out var candidates))
+            {
+                return null;
+            }
+
+            foreach (var candidate in candidates)
             {
                 if (candidate.Sources.Count == 0)
                 {
@@ -557,6 +727,16 @@ namespace AnimeAgg.Core.Services
             }
 
             return null;
+        }
+
+        private static string FuzzyKey(string normalizedTitle)
+        {
+            if (string.IsNullOrEmpty(normalizedTitle))
+            {
+                return string.Empty;
+            }
+
+            return TextUtil.NumericKey(normalizedTitle) + "|" + normalizedTitle[0];
         }
 
         private static List<AggregatedTitle> Snapshot(SectionState state)
@@ -615,6 +795,7 @@ namespace AnimeAgg.Core.Services
 
                 state.Items.Clear();
                 state.Index.Clear();
+                state.FuzzyIndex.Clear();
                 foreach (var item in cache.Items)
                 {
                     if (string.IsNullOrEmpty(item.NormalizedTitle))
@@ -624,6 +805,15 @@ namespace AnimeAgg.Core.Services
 
                     state.Items.Add(item);
                     state.Index[item.Id] = item;
+
+                    var fuzzyKey = FuzzyKey(item.NormalizedTitle);
+                    if (!state.FuzzyIndex.TryGetValue(fuzzyKey, out var bucket))
+                    {
+                        bucket = new List<AggregatedTitle>();
+                        state.FuzzyIndex[fuzzyKey] = bucket;
+                    }
+
+                    bucket.Add(item);
                 }
 
                 state.NextPage = Math.Max(cache.NextPage, 1);
@@ -635,6 +825,19 @@ namespace AnimeAgg.Core.Services
             {
                 Debug.WriteLine("[cache] read failed: " + ex);
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Пишем кэш не после каждой страницы: при полном подборе по разделу
+        /// это десятки сериализаций растущего списка. Первая страница и конец
+        /// раздела сохраняются всегда, промежуточные — раз в пять страниц.
+        /// </summary>
+        private void WriteCacheIfDue(SectionState state)
+        {
+            if (state.NextPage <= 2 || state.NextPage > state.TotalPages || state.NextPage % 5 == 0)
+            {
+                WriteCache(state);
             }
         }
 
@@ -686,6 +889,8 @@ namespace AnimeAgg.Core.Services
             public List<AggregatedTitle> Items { get; } = new List<AggregatedTitle>();
             public Dictionary<string, AggregatedTitle> Index { get; } =
                 new Dictionary<string, AggregatedTitle>(StringComparer.Ordinal);
+            public Dictionary<string, List<AggregatedTitle>> FuzzyIndex { get; } =
+                new Dictionary<string, List<AggregatedTitle>>(StringComparer.Ordinal);
             public int NextPage { get; set; }
             public int TotalPages { get; set; }
             public DateTime SavedAt { get; set; }

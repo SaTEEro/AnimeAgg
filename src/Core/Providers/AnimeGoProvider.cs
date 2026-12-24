@@ -366,10 +366,36 @@ namespace AnimeAgg.Core.Providers
 
             if (string.IsNullOrEmpty(animeId))
             {
-                throw new InvalidOperationException("AnimeGO: на странице не найден плеер.");
+                return new PlaybackInfo
+                {
+                    SourceId = Id,
+                    SiteUrl = detailUrl,
+                    Title = ParseTitle(html),
+                    Notice = "AnimeGO пока не добавил видео для этого тайтла."
+                };
             }
 
-            var content = await LoadPlayerContentAsync(animeId, detailUrl, ct).ConfigureAwait(false);
+            string content;
+            try
+            {
+                content = await LoadPlayerContentAsync(animeId, detailUrl, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[animego] player: " + ex.Message);
+                return new PlaybackInfo
+                {
+                    SourceId = Id,
+                    SiteUrl = detailUrl,
+                    Title = ParseTitle(html),
+                    Notice = "AnimeGO пока не добавил видео для этого тайтла."
+                };
+            }
+
             var providers = ParseProviders(content);
 
             // Сколько серий заявлено на странице (по расписанию серий).
@@ -531,7 +557,8 @@ namespace AnimeAgg.Core.Providers
                 return info;
             }
 
-            throw new InvalidOperationException("AnimeGO: источник не отдал видео для этого тайтла.");
+            info.Notice = "AnimeGO пока не добавил видео для этого тайтла.";
+            return info;
         }
 
         private void RegisterFallback(Playlist playlist, string embed)

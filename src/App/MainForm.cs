@@ -561,7 +561,7 @@ namespace AnimeAgg.App
                         break;
 
                     case "catalog.more":
-                        _catalog.LoadMore();
+                        _catalog.LoadMore(JsonUtil.GetInt(message, "count"));
                         break;
 
                     case "catalog.search":
@@ -877,6 +877,9 @@ namespace AnimeAgg.App
                 { "description", session.Description ?? string.Empty },
                 { "embedUrl", session.Info.EmbedUrl ?? string.Empty },
                 { "announcement", session.Info.Announcement },
+                { "notice", session.Info.Notice ?? string.Empty },
+                { "blocked", session.Info.Blocked },
+                { "blockedReason", session.Info.BlockedReason ?? string.Empty },
                 { "isSerial", session.Playlist.IsSerial },
                 { "defaultVkId", session.DefaultVkId },
                 { "seasons", seasons },

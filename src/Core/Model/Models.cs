@@ -93,6 +93,18 @@ namespace AnimeAgg.Core.Model
 
         /// <summary>Тайтл ещё не вышел (анонс) — видео пока нет.</summary>
         public bool Announcement { get; set; }
+
+        /// <summary>
+        /// Понятное пользователю сообщение, если источник не отдал видео
+        /// (например, на странице источника ещё нет плеера).
+        /// </summary>
+        public string Notice { get; set; }
+
+        /// <summary>Источник отдаёт видео только вне РФ (гео-блокировка).</summary>
+        public bool Blocked { get; set; }
+
+        /// <summary>Причина гео-блокировки для показа пользователю.</summary>
+        public string BlockedReason { get; set; }
     }
 
     public sealed class PlaylistItem

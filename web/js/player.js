@@ -31,6 +31,7 @@
     let request = null;
     let qualities = [];
     let currentVkId = null;
+    let failedQualities = null;
     let currentSeason = 1;
     let currentEpisode = 1;
     let hideTimer = 0;
@@ -121,6 +122,8 @@
         el.stageError.hidden = true;
         el.stageError.classList.remove('is-notice');
         el.retryBtn.hidden = false;
+        el.retryBtn.textContent = 'Повторить';
+        el.switchSourceBtn.hidden = true;
         el.stageErrorTitle.textContent = 'Не удалось загрузить видео';
     }
 
@@ -129,15 +132,44 @@
         el.stageErrorText.textContent = message || 'Неизвестная ошибка';
         el.stageError.classList.remove('is-notice');
         el.retryBtn.hidden = false;
+        el.retryBtn.textContent = 'Повторить';
+        el.switchSourceBtn.hidden = true;
         el.stageError.hidden = false;
         showSpinner(false);
     }
 
-    function showNotice(message) {
-        el.stageErrorTitle.textContent = 'Анонс';
+    function showNotice(message, title) {
+        el.stageErrorTitle.textContent = title || 'Анонс';
         el.stageErrorText.textContent = message || 'Добавьте в закладки, чтобы узнать о выходе';
         el.stageError.classList.add('is-notice');
         el.retryBtn.hidden = true;
+        el.switchSourceBtn.hidden = true;
+        el.stageError.hidden = false;
+        showSpinner(false);
+    }
+
+    function canSwitchSource() {
+        if (!request || !request.item || !Array.isArray(request.item.sources)) {
+            return false;
+        }
+
+        return request.item.sources.some((source) => {
+            if (!source || !source.url || !source.sourceId || source.sourceId === request.sourceId) {
+                return false;
+            }
+
+            return String(source.status || '').toLowerCase().indexOf('анонс') < 0;
+        });
+    }
+
+    function showBlocked(message) {
+        el.stageErrorTitle.textContent = 'Источник недоступен в РФ';
+        el.stageErrorText.textContent = message ||
+            'Сайт отдаёт видео только за пределами РФ. Включите VPN, смените регион или выберите другой источник.';
+        el.stageError.classList.add('is-notice');
+        el.retryBtn.hidden = false;
+        el.retryBtn.textContent = 'Повторить после смены региона';
+        el.switchSourceBtn.hidden = !canSwitchSource();
         el.stageError.hidden = false;
         showSpinner(false);
     }
@@ -524,6 +556,7 @@
 
     function requestSources(vkId, autoplay) {
         pendingTime = autoplay ? 0 : el.video.currentTime;
+        failedQualities = null;
         showSpinner(true);
         hideError();
         el.video.pause();
@@ -557,6 +590,41 @@
         el.qualitySelect.disabled = qualities.length <= 1;
         setPreferredQuality(selected.height);
         return selected;
+    }
+
+    // Если конкретный URL качества не открылся (код 4, мёртвый CDN),
+    // пробуем следующее доступное качество, прежде чем сдаваться.
+    function tryNextQuality() {
+        if (!qualities || qualities.length < 2) {
+            return false;
+        }
+
+        if (!failedQualities) {
+            failedQualities = new Set();
+        }
+
+        if (currentQuality) {
+            failedQualities.add(Number(currentQuality.height));
+        }
+
+        const next = qualities.find((quality) => !failedQualities.has(Number(quality.height)));
+        if (!next) {
+            return false;
+        }
+
+        currentQuality = next;
+        fillSelect(
+            el.qualitySelect,
+            qualities.map((quality) => ({ value: quality.height, label: quality.label })),
+            next.height,
+            'label',
+            'value'
+        );
+        el.qualitySelect.disabled = qualities.length <= 1;
+        showSpinner(true);
+        hideError();
+        playUrl(next.url, true);
+        return true;
     }
 
     function playUrl(url, preserveTime) {
@@ -625,7 +693,13 @@
 
             hls.on(window.Hls.Events.ERROR, (event, data) => {
                 if (data && data.fatal) {
-                    showError('Ошибка HLS: ' + (data.details || data.type || 'неизвестно'));
+                    const text = 'Не удалось воспроизвести HLS-поток. Пробуем другой источник.';
+                    if (tryNextQuality()) {
+                        return;
+                    }
+
+                    showError(text);
+                    notifyFailure(text);
                 }
             });
 
@@ -816,6 +890,17 @@
         el.retryBtn.addEventListener('click', () => {
             if (currentVkId) {
                 requestSources(currentVkId, true);
+                return;
+            }
+
+            if (typeof options.onRetrySource === 'function') {
+                options.onRetrySource();
+            }
+        });
+
+        el.switchSourceBtn.addEventListener('click', () => {
+            if (typeof options.onSwitchSource === 'function') {
+                options.onSwitchSource();
             }
         });
 
@@ -875,6 +960,9 @@
 
             setPreferredQuality(height);
             currentQuality = quality;
+            if (failedQualities) {
+                failedQualities.delete(height);
+            }
 
             const previousId = cacheId;
             cacheId = '';
@@ -933,7 +1021,13 @@
 
         el.video.addEventListener('error', () => {
             if (el.video.error) {
-                showError('Код ошибки: ' + el.video.error.code + '. Попробуйте выбрать другое качество или озвучку.');
+                const text = 'Не удалось воспроизвести видео. Пробуем другую озвучку или источник.';
+                if (tryNextQuality()) {
+                    return;
+                }
+
+                showError(text);
+                notifyFailure(text);
             }
         });
 
@@ -1292,6 +1386,7 @@
                 stageErrorTitle: document.getElementById('stageErrorTitle'),
                 stageErrorText: document.getElementById('stageErrorText'),
                 retryBtn: document.getElementById('retryBtn'),
+                switchSourceBtn: document.getElementById('switchSourceBtn'),
                 controls: document.getElementById('controls'),
                 seek: document.getElementById('seek'),
                 playBtn: document.getElementById('playBtn'),
@@ -1498,6 +1593,29 @@
                 return;
             }
 
+            if (info.blocked) {
+                el.video.pause();
+                el.video.removeAttribute('src');
+                el.video.load();
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+                el.sub.textContent = [info.sourceName, 'недоступно в РФ'].filter(Boolean).join(' · ');
+                showBlocked(info.blockedReason);
+                return;
+            }
+
+            if (info.notice) {
+                el.video.pause();
+                el.video.removeAttribute('src');
+                el.video.load();
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+                el.sub.textContent = [info.sourceName, 'нет видео'].filter(Boolean).join(' · ');
+                showNotice(info.notice, 'Видео пока нет');
+                notifyFailure(info.notice);
+                return;
+            }
+
             if (embed) {
                 el.video.pause();
                 el.video.removeAttribute('src');
@@ -1569,6 +1687,7 @@
             }
 
             qualities = (message.qualities || []).slice();
+            failedQualities = null;
             if (qualities.length === 0) {
                 const text = 'Не удалось получить видеопоток. Возможно, серия ещё не загружена.';
                 showError(text);

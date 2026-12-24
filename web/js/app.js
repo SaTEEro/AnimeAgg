@@ -39,6 +39,8 @@
         currentItem: null,
         currentSourceId: null,
         lastGoodSource: null,
+        failedSources: Object.create(null),
+        fallbackPending: false,
         pendingScroll: null,
         statusShown: false,
         tabs: [{ id: 'home', kind: 'home', title: 'Каталог' }],
@@ -69,6 +71,8 @@
     let playerRequest = null;
     let coverTimer = 0;
     let searchTimer = 0;
+    let currentFiltered = [];
+    let virtualRaf = 0;
 
     /* ------------------------- Утилиты ------------------------- */
 
@@ -78,6 +82,36 @@
             .replace(/ё/g, 'е')
             .replace(/[^a-zа-я0-9]+/gi, ' ')
             .trim();
+    }
+
+    // Тип из источника (для быстрого отсечения фильмов до ответа Shikimori).
+    function sourceHintKind(source) {
+        const text = normalize((source && source.season) || '');
+        if (!text) {
+            return '';
+        }
+
+        if (text.indexOf('фильм') >= 0 || text.indexOf('movie') >= 0) {
+            return 'movie';
+        }
+
+        if (text.indexOf('ona') >= 0) {
+            return 'ona';
+        }
+
+        if (text.indexOf('ova') >= 0) {
+            return 'ova';
+        }
+
+        if (text.indexOf('спешл') >= 0 || text.indexOf('special') >= 0) {
+            return 'special';
+        }
+
+        if (text === 'tv' || text.indexOf('сериал') >= 0) {
+            return 'tv';
+        }
+
+        return '';
     }
 
     function escapeHtml(text) {
@@ -119,7 +153,7 @@
     /* ------------------------- Shikimori ------------------------- */
 
     const SHIKI_API = 'https://shikimori.io/api';
-    const SHIKI_KEY = 'animeagg.shiki.v9';
+    const SHIKI_KEY = 'animeagg.shiki.v10';
     const SHIKI_DESC_KEY = 'animeagg.shiki.desc.v1';
     const SHIKI_PAGE_KEY = 'animeagg.shiki.pages.v1';
     const SHIKI_GENRES_KEY = 'animeagg.shiki.genres.v2';
@@ -133,14 +167,17 @@
         let genres = [];
         let queue = [];
         let pending = Object.create(null);
-        let busy = false;
+        let running = 0;
+        const MAX_WORKERS = 2;
         let genresPromise = null;
         let lastCall = 0;
         let notifyTimer = 0;
+        let saveMapTimer = 0;
         let onChange = null;
         let pages = {};
         let origins = Object.create(null);
         let hints = Object.create(null);
+        let years = Object.create(null);
 
         try {
             map = JSON.parse(localStorage.getItem(SHIKI_KEY) || '{}') || {};
@@ -173,6 +210,27 @@
                 /* noop */
             }
         }
+
+        // Во время прокрутки метаданные приходят пачками. Писать весь JSON
+        // в localStorage после каждого тайтла — лишние синхронные операции.
+        function scheduleSaveMap() {
+            if (saveMapTimer) {
+                return;
+            }
+
+            saveMapTimer = setTimeout(() => {
+                saveMapTimer = 0;
+                saveMap();
+            }, 1200);
+        }
+
+        window.addEventListener('beforeunload', () => {
+            if (saveMapTimer) {
+                clearTimeout(saveMapTimer);
+                saveMapTimer = 0;
+                saveMap();
+            }
+        });
 
         function savePages() {
             try {
@@ -276,35 +334,10 @@
         }
 
         function hintKind(source) {
-            const text = normalize((source && source.season) || '');
-            if (!text) {
-                return '';
-            }
-
-            if (text.indexOf('фильм') >= 0 || text.indexOf('movie') >= 0) {
-                return 'movie';
-            }
-
-            if (text.indexOf('ona') >= 0) {
-                return 'ona';
-            }
-
-            if (text.indexOf('ova') >= 0) {
-                return 'ova';
-            }
-
-            if (text.indexOf('спешл') >= 0 || text.indexOf('special') >= 0) {
-                return 'special';
-            }
-
-            if (text === 'tv' || text.indexOf('сериал') >= 0) {
-                return 'tv';
-            }
-
-            return '';
+            return sourceHintKind(source);
         }
 
-        function pickTitle(list, normalized, hint) {
+        function pickTitle(list, normalized, hint, year) {
             const ANIME_KIND_RANK = { tv: 5, ona: 4, ova: 3, movie: 2, special: 1, music: 0 };
             let best = null;
             let bestScore = 0;
@@ -319,11 +352,26 @@
                     .concat(anime.synonyms || [])
                     .filter(Boolean);
 
+                const aired = String(anime.aired_on || anime.airedOn || '');
+                const animeYear = Number(aired.slice(0, 4)) || 0;
+
                 variants.forEach((variant) => {
                     const variantNorm = normalize(variant);
-                    const score = similarity(normalized, variantNorm);
+                    let score = similarity(normalized, variantNorm);
                     const specificity = -Math.abs(normalized.length - variantNorm.length);
                     const kind = ANIME_KIND_RANK[anime && anime.kind] || 0;
+
+                    // Год из карточки источника помогает отличить «Созданный в
+                    // Бездне 2» от первого сезона, у которого в Shikimori
+                    // название без цифры, и наоборот.
+                    if (year && animeYear) {
+                        if (animeYear === year) {
+                            score += 0.08;
+                        } else if (Math.abs(animeYear - year) <= 1) {
+                            score += 0.04;
+                        }
+                    }
+
                     const rank = specificity * 100000 + kind * 100 + (Number(anime && anime.episodes) || 0);
 
                     if (score > bestScore) {
@@ -340,6 +388,16 @@
             });
 
             return bestScore >= 0.86 ? best : null;
+        }
+
+        function baseTitle(title) {
+            let text = String(title || '').trim();
+            text = text
+                .replace(/\s*[:\-–—]?\s*(?:сезон|season)\s*\d{1,2}\s*$/i, '')
+                .replace(/\s*[:\-–—]?\s*\d{1,2}\s*(?:сезон|season)\s*$/i, '')
+                .replace(/\s+\d{1,2}\s*$/i, '')
+                .trim();
+            return text;
         }
 
         function compact(detail, kindById) {
@@ -753,15 +811,29 @@
                 return null;
             }
 
-            const list = await getJson(SHIKI_API + '/animes?search=' +
+            const hint = hints[normalized];
+            const year = years[normalized];
+            let list = await getJson(SHIKI_API + '/animes?search=' +
                 encodeURIComponent(title) + '&limit=6');
 
-            if (!Array.isArray(list) || list.length === 0) {
-                return await findAniList(title);
+            let match = Array.isArray(list) && list.length > 0
+                ? pickTitle(list, normalized, hint, year)
+                : null;
+
+            // «Созданный в Бездне 2» Shikimori знает как «...: Солнце,
+            // вспыхнувшее в Золотом городе». Если по полному названию не
+            // нашли — ищем по базовому названию и выбираем сезон по году.
+            if (!match) {
+                const base = baseTitle(title);
+                if (base && normalize(base) !== normalized) {
+                    list = await getJson(SHIKI_API + '/animes?search=' +
+                        encodeURIComponent(base) + '&limit=8');
+                    if (Array.isArray(list) && list.length > 0) {
+                        match = pickTitle(list, normalize(base), hint, year);
+                    }
+                }
             }
 
-            const hint = hints[normalized];
-            const match = pickTitle(list, normalized, hint);
             if (!match) {
                 return await findAniList(title);
             }
@@ -816,7 +888,7 @@
 
             // Показываем основные поля сразу, не дожидаясь страницы с первоисточником.
             map[normalized] = entry;
-            saveMap();
+            scheduleSaveMap();
             notify();
 
             const page = await pageInfo(detail.id);
@@ -838,11 +910,11 @@
         }
 
         async function worker() {
-            if (busy) {
+            if (running >= MAX_WORKERS) {
                 return;
             }
 
-            busy = true;
+            running++;
 
             try {
                 while (queue.length > 0) {
@@ -855,7 +927,7 @@
                     try {
                         const entry = await resolve(title);
                         map[key] = entry || { id: 0, at: Date.now() };
-                        saveMap();
+                        scheduleSaveMap();
                     } catch (error) {
                         // Сеть или лимит — попробуем в следующий раз.
                         delete pending[key];
@@ -866,7 +938,10 @@
                     notify();
                 }
             } finally {
-                busy = false;
+                running--;
+                if (queue.length > 0) {
+                    worker();
+                }
             }
         }
 
@@ -881,7 +956,8 @@
                 }
 
                 const known = map[key];
-                if (known && now - (known.at || 0) < SHIKI_TTL) {
+                const ttl = known && !known.id ? 60 * 60 * 1000 : SHIKI_TTL;
+                if (known && now - (known.at || 0) < ttl) {
                     return;
                 }
 
@@ -1038,6 +1114,11 @@
                     const hint = hintKind(entry) || hintKind(source);
                     if (key && hint && !hints[key]) {
                         hints[key] = hint;
+                    }
+
+                    const year = Number(entry.year) || 0;
+                    if (key && year && !years[key]) {
+                        years[key] = year;
                     }
 
                     titles.push(entry.title);
@@ -1414,6 +1495,20 @@
         return match ? Number(match[1]) : 0;
     }
 
+    // Источник с сериями предпочтительнее встроенного трейлера/анонса.
+    function sourceScore(source) {
+        let score = parseEpisodeNumber(source && source.episode) * 2;
+        if (((source && source.episode) || '').trim()) {
+            score += 200;
+        }
+
+        if (normalize(source && source.status) === 'анонс') {
+            score -= 1000;
+        }
+
+        return score;
+    }
+
     function findSectionItem(id) {
         let found = null;
         state.data.forEach((section) => {
@@ -1767,6 +1862,13 @@
             state.filters.fullLoaded = false;
             renderTabs();
 
+            if (state.mode === 'search' || state.mode === 'bookmarks') {
+                renderGrid();
+                updateMeta();
+                updateProgress();
+                return;
+            }
+
             if (wasFull) {
                 resetCatalogView();
             } else {
@@ -1777,9 +1879,24 @@
             return;
         }
 
-        if (state.mode !== 'catalog') {
+        if (state.mode !== 'catalog' && state.mode !== 'search') {
             state.mode = 'catalog';
             document.body.classList.remove('is-bookmarks');
+        }
+
+        // Во время поиска фильтры применяются к уже найденным результатам,
+        // а не запускают повторный обход всего каталога. Новые результаты
+        // поиска будут добавляться в ленту по мере поступления.
+        if (state.mode === 'search') {
+            state.filters.results = [];
+            state.filters.loading = false;
+            state.filters.fullLoaded = false;
+            el.catalogView.scrollTop = 0;
+            renderTabs();
+            renderGrid();
+            updateMeta();
+            updateProgress();
+            return;
         }
 
         startFilterSearch();
@@ -1800,6 +1917,7 @@
         }
 
         renderTabs();
+        el.catalogView.scrollTop = 0;
         clearGrid();
         removeSkeletons();
         renderSkeletons(6);
@@ -1845,7 +1963,7 @@
         }
 
         section.loadingMore = true;
-        Bridge.send('catalog.more');
+        Bridge.send('catalog.more', { count: 4 });
     }
 
     function maybeFinishFilterLoad() {
@@ -1954,6 +2072,19 @@
     /// Соответствие тайтла активному разделу (по данным Shikimori).
     function itemSectionFit(item) {
         const meta = Shiki.get(item.title);
+        const sourceKinds = [sourceHintKind(item)]
+            .concat((item.sources || []).map((source) => sourceHintKind(source)))
+            .filter(Boolean);
+        const sourceKind = sourceKinds.indexOf('movie') >= 0
+            ? 'movie'
+            : (sourceKinds[0] || '');
+
+        // Источник уже знает, что это фильм, — не ждём Shikimori и не
+        // показываем его в «Сериалах»/«Онгоингах».
+        if (sourceKind === 'movie') {
+            return state.activeSectionId === 'films';
+        }
+
         if (!meta) {
             // Тип пока неизвестен — в «Сериалах» оставляем, в узких разделах скрываем.
             return state.activeSectionId === 'series';
@@ -2238,19 +2369,6 @@
 
         // Для открытия предпочитаем источник с сериями, а не встроенный
         // трейлер/анонс без списка эпизодов. Чем больше номер серии — тем выше.
-        const sourceScore = (source) => {
-            let score = parseEpisodeNumber(source.episode) * 2;
-            if ((source.episode || '').trim()) {
-                score += 200;
-            }
-
-            if (normalize(source.status) === 'анонс') {
-                score -= 1000;
-            }
-
-            return score;
-        };
-
         const ordered = item.sources.slice().sort((a, b) => sourceScore(b) - sourceScore(a));
         const primary = filtered || ordered[0] || {};
         const covers = itemCovers(item);
@@ -2326,21 +2444,51 @@
             '</div>';
     }
 
-    function renderGrid() {
-        const filtered = getFiltered();
-        const wanted = new Set(filtered.map((item) => item.id));
+    function getVirtualRange(list) {
+        const style = window.getComputedStyle(el.grid);
+        const columns = String(style.gridTemplateColumns || '')
+            .split(/\s+/)
+            .filter(Boolean).length || 1;
+        const rowHeight = parseFloat(style.gridAutoRows) || 290;
+        const rowGap = parseFloat(style.rowGap) || 16;
+        const stride = rowHeight + rowGap;
+        const totalRows = Math.max(1, Math.ceil(list.length / columns));
+        const base = Math.max(0, el.grid.offsetTop - (el.catalogView.offsetTop || 0));
+        const scroll = Math.max(0, el.catalogView.scrollTop - base);
+        const visibleRows = Math.max(1, Math.ceil((el.catalogView.clientHeight || 0) / stride));
+        const anchor = Math.floor(scroll / stride);
+        const firstRow = Math.max(0, Math.min(totalRows - 1, anchor - 2));
+        const lastRow = Math.max(firstRow + 1, Math.min(totalRows, anchor + visibleRows + 3));
 
-        // Подтягиваем метаданные Shikimori (или AniList) для тех, кого ещё нет в кэше.
-        Shiki.ensure(filtered, state.mode === 'search');
+        return {
+            columns,
+            stride,
+            totalRows,
+            firstRow,
+            lastRow,
+            start: Math.min(list.length, firstRow * columns),
+            end: Math.min(list.length, lastRow * columns)
+        };
+    }
+
+    function renderVirtualWindow(list) {
+        const range = getVirtualRange(list);
+        const visible = list.slice(range.start, range.end);
+        const wanted = new Set(visible.map((item) => item.id));
+
+        // Метаданные нужны только видимым карточкам. Иначе при 3000 тайтлов
+        // Shikimori-очередь и DOM растягиваются на весь раздел.
+        Shiki.ensure(visible, state.mode === 'search');
 
         cardNodes.forEach((node, id) => {
             if (!wanted.has(id)) {
+                rotatingCards.delete(node);
                 node.remove();
                 cardNodes.delete(id);
             }
         });
 
-        filtered.forEach((item, index) => {
+        visible.forEach((item, index) => {
             let node = cardNodes.get(item.id);
             const reference = el.grid.children[index] || null;
 
@@ -2359,12 +2507,48 @@
                 el.grid.insertBefore(node, reference);
             }
         });
+
+        el.grid.style.paddingTop = (14 + range.firstRow * range.stride) + 'px';
+        el.grid.style.paddingBottom =
+            (44 + Math.max(0, range.totalRows - range.lastRow) * range.stride) + 'px';
+    }
+
+    function renderGrid() {
+        const filtered = getFiltered();
+        currentFiltered = filtered;
+
+        // Во время поиска фильтр должен знать тип/год/жанры всех кандидатов,
+        // поэтому метаданные грузим для всего небольшого результата поиска.
+        // В обычном каталоге — только для видимого окна.
+        if (filtersActive() && state.mode === 'search') {
+            Shiki.ensure(state.search.items, true);
+        }
+
+        removeSkeletons();
+        renderVirtualWindow(filtered);
+    }
+
+    function scheduleVirtualRender() {
+        if (virtualRaf) {
+            return;
+        }
+
+        virtualRaf = requestAnimationFrame(() => {
+            virtualRaf = 0;
+            renderVirtualWindow(currentFiltered);
+        });
     }
 
     function clearGrid() {
-        cardNodes.forEach((node) => node.remove());
+        cardNodes.forEach((node) => {
+            rotatingCards.delete(node);
+            node.remove();
+        });
         cardNodes.clear();
         el.grid.innerHTML = '';
+        el.grid.style.paddingTop = '';
+        el.grid.style.paddingBottom = '';
+        currentFiltered = [];
     }
 
     function renderSkeletons(count) {
@@ -2718,8 +2902,15 @@
 
     function openTitleTab(tab) {
         state.view = 'player';
-        state.currentItem = tab.request.item || null;
+        const nextItem = tab.request.item || null;
+        const nextId = nextItem ? nextItem.id : '';
+        if (!state.currentItem || state.currentItem.id !== nextId) {
+            state.failedSources = Object.create(null);
+        }
+
+        state.currentItem = nextItem;
         state.currentSourceId = tab.request.sourceId || '';
+        state.fallbackPending = false;
 
         el.catalogView.hidden = true;
         el.playerView.hidden = false;
@@ -2780,18 +2971,68 @@
         };
     }
 
-    // Источник не смог открыться — возвращаемся на предыдущий рабочий.
-    function handleSourceFailed(sourceId, message) {
-        const good = state.lastGoodSource;
-        const itemId = state.currentItem ? state.currentItem.id : '';
-        const reason = (message || 'источник недоступен').trim();
+    function nextSourceFor(item, sourceId) {
+        const itemId = item ? item.id : '';
+        if (!itemId) {
+            return null;
+        }
 
-        if (!good || !itemId || good.id === sourceId || good.itemId !== itemId || state.currentSourceId !== sourceId) {
+        return (item.sources || [])
+            .filter((source) => source && source.url && source.sourceId &&
+                source.sourceId !== sourceId &&
+                normalize(source.status) !== 'анонс' &&
+                !state.failedSources[itemId + '|' + source.sourceId])
+            .sort((a, b) => sourceScore(b) - sourceScore(a))[0] || null;
+    }
+
+    function switchToNextSource() {
+        const item = state.currentItem;
+        if (!item) {
             return;
         }
 
-        toast('error', sourceTitle(sourceId) + ': ' + reason + ' Возвращаемся на ' + sourceTitle(good.id) + '.');
-        navigate(watchHash(good.id, good.url));
+        const next = nextSourceFor(item, state.currentSourceId);
+        if (!next) {
+            toast('info', 'Другого источника с видео для этого тайтла нет.');
+            return;
+        }
+
+        state.fallbackPending = true;
+        navigate(watchHash(next.sourceId, next.url));
+    }
+
+    // Источник не смог открыться — пробуем другой источник этого же тайтла,
+    // а если ничего не вышло, возвращаемся на последний рабочий.
+    function handleSourceFailed(sourceId, message) {
+        const item = state.currentItem;
+        const itemId = item ? item.id : '';
+        const reason = (message || 'источник недоступен').trim();
+
+        if (!itemId || !sourceId || state.fallbackPending) {
+            return;
+        }
+
+        state.failedSources[itemId + '|' + sourceId] = true;
+
+        const good = state.lastGoodSource;
+        if (good && good.itemId === itemId && good.id !== sourceId &&
+            !state.failedSources[itemId + '|' + good.id]) {
+            state.fallbackPending = true;
+            toast('error', sourceTitle(sourceId) + ': ' + reason + ' Возвращаемся на ' + sourceTitle(good.id) + '.');
+            navigate(watchHash(good.id, good.url));
+            return;
+        }
+
+        const next = nextSourceFor(item, sourceId);
+
+        if (next) {
+            state.fallbackPending = true;
+            toast('error', sourceTitle(sourceId) + ': ' + reason + ' Пробуем ' + sourceTitle(next.sourceId) + '.');
+            navigate(watchHash(next.sourceId, next.url));
+            return;
+        }
+
+        toast('error', sourceTitle(sourceId) + ': ' + reason + ' Больше источников с видео нет.');
     }
 
     function showCatalog() {
@@ -2977,6 +3218,7 @@
         state.search.titlesReady = false;
         state.loaded = true;
 
+        el.catalogView.scrollTop = 0;
         clearGrid();
         removeSkeletons();
         renderSkeletons(6);
@@ -3150,7 +3392,10 @@
             updateMeta();
         });
 
-        el.catalogView.addEventListener('scroll', maybeLoadMore, { passive: true });
+        el.catalogView.addEventListener('scroll', () => {
+            scheduleVirtualRender();
+            maybeLoadMore();
+        }, { passive: true });
 
         el.search.addEventListener('input', () => {
             clearTimeout(searchTimer);
@@ -3166,6 +3411,11 @@
                 clearTimeout(searchTimer);
                 state.query = query;
                 exitSearch();
+
+                if (filtersActive()) {
+                    applyFilters();
+                    return;
+                }
 
                 if (!ensureActiveSectionLoaded()) {
                     renderGrid();
@@ -3183,6 +3433,11 @@
             if (event.key === 'Escape') {
                 clearSearchInput();
 
+                if (filtersActive()) {
+                    applyFilters();
+                    return;
+                }
+
                 if (!ensureActiveSectionLoaded()) {
                     renderGrid();
                     updateMeta();
@@ -3192,6 +3447,11 @@
 
         el.searchClear.addEventListener('click', () => {
             clearSearchInput();
+
+            if (filtersActive()) {
+                applyFilters();
+                return;
+            }
 
             if (!ensureActiveSectionLoaded()) {
                 renderGrid();
@@ -3228,6 +3488,16 @@
             if (tab) {
                 activateTab(tab.getAttribute('data-tab'));
             }
+        });
+
+        let resizeTimer = 0;
+        window.addEventListener('resize', () => {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => {
+                if (state.view === 'catalog') {
+                    renderGrid();
+                }
+            }, 120);
         });
 
         window.addEventListener('hashchange', applyRoute);
@@ -3608,6 +3878,8 @@
                 }
             },
             onSourceChange: (sourceId, url) => {
+                state.failedSources = Object.create(null);
+                state.fallbackPending = false;
                 const tab = activeTab();
                 if (tab && tab.kind === 'title') {
                     tab.request = Object.assign({}, tab.request, { sourceId: sourceId, detailUrl: url });
@@ -3619,7 +3891,15 @@
                 navigate(watchHash(sourceId, url));
             },
             onSourceReady: (sourceId, url) => rememberGoodSource(sourceId, url),
-            onSourceFailed: (sourceId, message) => handleSourceFailed(sourceId, message)
+            onSourceFailed: (sourceId, message) => handleSourceFailed(sourceId, message),
+            onRetrySource: () => {
+                const tab = activeTab();
+                if (tab && tab.kind === 'title') {
+                    playerRequest = null;
+                    activateTab(tab.id);
+                }
+            },
+            onSwitchSource: () => switchToNextSource()
         });
 
         bindUi();
@@ -3631,6 +3911,8 @@
         Shiki.onChange(() => {
             if (state.view === 'catalog') {
                 renderGrid();
+                updateMeta();
+                updateProgress();
             }
         });
 

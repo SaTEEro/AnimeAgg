@@ -422,6 +422,18 @@ namespace AnimeAgg.Core.Providers
         /// между которыми вставлен мусор вида «//...==» и односимвольные метки.
         /// Перебираем варианты удаления меток и берём первый, который декодируется в JSON.
         /// </summary>
+        private static bool IsBlockedConfig(string config)
+        {
+            if (string.IsNullOrEmpty(config))
+            {
+                return false;
+            }
+
+            return config.IndexOf("-block", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   config.IndexOf("/block,", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   config.IndexOf("block,.mp4", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static string DeobfuscatePlayerConfig(string html)
         {
             var match = PlayerConfigRegex.Match(html);
@@ -630,6 +642,21 @@ namespace AnimeAgg.Core.Providers
             }
 
             var season = ParseSeason(release.Title);
+            var config = DeobfuscatePlayerConfig(html);
+            if (IsBlockedConfig(config))
+            {
+                return new PlaybackInfo
+                {
+                    SourceId = Id,
+                    SiteUrl = detailUrl,
+                    Title = release.Title,
+                    Blocked = true,
+                    BlockedReason =
+                        "DreamersCast не отдаёт видео для этого тайтла в РФ. " +
+                        "Включите VPN, смените регион или выберите другой источник."
+                };
+            }
+
             var episodes = ParseEpisodes(html, season);
             if (episodes.Count > 0)
             {
