@@ -88,7 +88,7 @@ if ($NoPublish) {
     return
 }
 
-$versionNotes = Join-Path $root "release-notes\$version.md"
+$versionNotes = Join-Path $root "release-notes\v$version.md"
 $notesPath = Join-Path $dist "notes-$version.md"
 
 if (Test-Path $versionNotes) {
