@@ -14,7 +14,7 @@ using AnimeAgg.Core.Text;
 namespace AnimeAgg.Core.Providers
 {
     /// <summary>
-    /// Источник animevost.lol.
+    /// Источник AnimeVost и его зеркала.
     /// Каталог — HTML-страницы разделов, плеер — публичный API cdnvideohub,
     /// который использует сам сайт.
     /// </summary>
@@ -23,8 +23,119 @@ namespace AnimeAgg.Core.Providers
         private const string PlayerApi = "https://plapi.cdnvideohub.com/api/v1";
         private const int CardsPerPage = 20;
 
+        // AnimeVost.su — живое зеркало с тем же каталогом и нативным плеером CVH.
+        // Официальные v14/org оставляем запасными: их CDN roomfish сейчас не резолвится.
+        private static readonly string[] Mirrors =
+        {
+            "https://www.animevost.su",
+            "https://v14.vost.pw",
+            "https://animevost.org",
+            "https://animevost.lol"
+        };
+
+        private static readonly object MirrorLock = new object();
+        private static int _mirror;
+
+        private static string CurrentBase
+        {
+            get
+            {
+                lock (MirrorLock)
+                {
+                    return Mirrors[_mirror];
+                }
+            }
+        }
+
+        private static string PathOf(string url)
+        {
+            if (string.IsNullOrEmpty(url))
+            {
+                return "/";
+            }
+
+            var scheme = url.IndexOf("://", StringComparison.Ordinal);
+            if (scheme < 0)
+            {
+                return url.StartsWith("/", StringComparison.Ordinal) ? url : "/" + url;
+            }
+
+            var slash = url.IndexOf('/', scheme + 3);
+            return slash < 0 ? "/" : url.Substring(slash);
+        }
+
+        /// <summary>Запрос с перебором зеркал сайта.</summary>
+        private static Task<string> GetFromMirrorsAsync(
+            string path,
+            CancellationToken ct,
+            Func<string, bool> accept = null)
+        {
+            return GetFromMirrorsAsync(_ => path, ct, accept);
+        }
+
+        private static async Task<string> GetFromMirrorsAsync(
+            Func<string, string> pathFor,
+            CancellationToken ct,
+            Func<string, bool> accept = null)
+        {
+            Exception last = null;
+            int start;
+
+            lock (MirrorLock)
+            {
+                start = _mirror;
+            }
+
+            for (var offset = 0; offset < Mirrors.Length; offset++)
+            {
+                var index = (start + offset) % Mirrors.Length;
+                var baseUrl = Mirrors[index];
+
+                try
+                {
+                    using (var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    {
+                        attempt.CancelAfter(TimeSpan.FromSeconds(8));
+
+                        var html = await Http.GetStringAsync(baseUrl + pathFor(baseUrl), baseUrl + "/", null, attempt.Token)
+                            .ConfigureAwait(false);
+
+                        if (accept != null && !accept(html))
+                        {
+                            // 200, но это заглушка/челлендж, а не страница сайта.
+                            last = new InvalidOperationException("AnimeVost: зеркало " + baseUrl + " вернуло не страницу");
+                            Debug.WriteLine("[animevost] " + baseUrl + ": unexpected page");
+                            continue;
+                        }
+
+                        lock (MirrorLock)
+                        {
+                            _mirror = index;
+                        }
+
+                        return html;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (last == null || ex.Message.IndexOf("404", StringComparison.Ordinal) >= 0)
+                    {
+                        last = ex;
+                    }
+
+                    Debug.WriteLine("[animevost] " + baseUrl + ": " + ex.Message);
+                }
+            }
+
+            throw last ?? new InvalidOperationException("AnimeVost недоступен");
+        }
+
         private static readonly Regex CardRegex = new Regex(
             @"<article\s+class=""tcard"">(?<card>[\s\S]*?)</article>",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex SuCardMarkerRegex = new Regex(
+            @"class=""item\s+item-main\s+item-card",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly Regex PageNumberRegex = new Regex(
@@ -73,19 +184,37 @@ namespace AnimeAgg.Core.Providers
             get { return CatalogSections.All; }
         }
 
-        private static string SectionUrl(string sectionId)
+        private static bool IsOfficialBase(string baseUrl)
         {
-            if (string.Equals(sectionId, CatalogSections.Films.Id, StringComparison.OrdinalIgnoreCase))
+            return baseUrl.IndexOf("vost.pw", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   baseUrl.IndexOf("animevost.org", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsSuBase(string baseUrl)
+        {
+            return baseUrl.IndexOf("animevost.su", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static string SectionPath(string sectionId, int page, string baseUrl)
+        {
+            string path;
+            var films = string.Equals(sectionId, CatalogSections.Films.Id, StringComparison.OrdinalIgnoreCase);
+            var series = string.Equals(sectionId, CatalogSections.Series.Id, StringComparison.OrdinalIgnoreCase);
+
+            if (IsSuBase(baseUrl))
             {
-                return "https://animevost.lol/animefilms/";
+                path = films ? "/polnometrazhnyj/" : series ? "/anime-tv/" : "/ongoing/";
+            }
+            else if (IsOfficialBase(baseUrl))
+            {
+                path = films ? "/tip/polnometrazhnyy-film/" : series ? "/tip/tv/" : "/ongoing/";
+            }
+            else
+            {
+                path = films ? "/animefilms/" : series ? "/anime-serialy/" : "/ongoingi/";
             }
 
-            if (string.Equals(sectionId, CatalogSections.Series.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                return "https://animevost.lol/anime-serialy/";
-            }
-
-            return "https://animevost.lol/ongoingi/";
+            return page <= 1 ? path : path + "page/" + page + "/";
         }
 
         public async Task<CatalogPageResult> GetCatalogPageAsync(CatalogSection section, int page, CancellationToken ct)
@@ -95,13 +224,18 @@ namespace AnimeAgg.Core.Providers
                 page = 1;
             }
 
-            var sectionUrl = SectionUrl(section != null ? section.Id : CatalogSections.Ongoing.Id);
-            var url = page == 1 ? sectionUrl : sectionUrl + "page/" + page + "/";
+            var sectionId = section != null ? section.Id : CatalogSections.Ongoing.Id;
 
             string html;
             try
             {
-                html = await Http.GetStringAsync(url, sectionUrl, null, ct).ConfigureAwait(false);
+                html = await GetFromMirrorsAsync(
+                        baseUrl => SectionPath(sectionId, page, baseUrl),
+                        ct,
+                        pageHtml => CardRegex.IsMatch(pageHtml) ||
+                                    SuCardMarkerRegex.IsMatch(pageHtml) ||
+                                    pageHtml.IndexOf("shortstory", StringComparison.OrdinalIgnoreCase) >= 0)
+                    .ConfigureAwait(false);
             }
             catch (System.Net.Http.HttpRequestException ex)
             {
@@ -120,6 +254,19 @@ namespace AnimeAgg.Core.Providers
                 TotalPages = ParsePageCount(html)
             };
 
+            if (SuCardMarkerRegex.IsMatch(html))
+            {
+                ParseSuCards(html, page, result);
+                return result;
+            }
+
+            if (html.IndexOf("tcard", StringComparison.OrdinalIgnoreCase) < 0 &&
+                html.IndexOf("shortstory", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                ParseOfficialCards(html, page, result);
+                return result;
+            }
+
             var index = 0;
             foreach (Match match in CardRegex.Matches(html))
             {
@@ -135,6 +282,252 @@ namespace AnimeAgg.Core.Providers
             return result;
         }
 
+        private static readonly (string Word, int Number)[] SeasonWords =
+        {
+            ("перв", 1),
+            ("втор", 2),
+            ("трет", 3),
+            ("четв", 4),
+            ("пят", 5),
+            ("шест", 6),
+            ("седьм", 7),
+            ("восьм", 8),
+            ("девят", 9),
+            ("десят", 10)
+        };
+
+        private static string OfficialTitle(string raw)
+        {
+            var text = (raw ?? string.Empty).Trim();
+            var slash = text.IndexOf(" / ", StringComparison.Ordinal);
+            if (slash > 0)
+            {
+                text = text.Substring(0, slash).Trim();
+            }
+
+            var bracket = text.IndexOf(" [", StringComparison.Ordinal);
+            if (bracket > 0)
+            {
+                text = text.Substring(0, bracket).Trim();
+            }
+
+            // «(второй сезон)» → «2», чтобы карточка склеивалась с «… 2» других источников.
+            var seasonWord = Regex.Match(text, @"\(\s*(?<w>[а-яё]+)\s+сезон\s*\)", RegexOptions.IgnoreCase);
+            if (seasonWord.Success)
+            {
+                var word = seasonWord.Groups["w"].Value.ToLowerInvariant().Replace('ё', 'е');
+                foreach (var pair in SeasonWords)
+                {
+                    if (word.StartsWith(pair.Word, StringComparison.Ordinal))
+                    {
+                        text = text.Substring(0, seasonWord.Index).TrimEnd() +
+                               " " + pair.Number +
+                               text.Substring(seasonWord.Index + seasonWord.Length);
+                        break;
+                    }
+                }
+            }
+
+            text = Regex.Replace(text, @"\(\s*(?<n>\d+)\s*сезон\s*\)", " $1", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\s+сезон\s*(?<n>\d+)", " $1", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"(?<n>\d+)\s+сезон\b", " $1", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, @"\s{2,}", " ").Trim();
+
+            return text;
+        }
+
+        private void ParseOfficialCards(string html, int page, CatalogPageResult result)
+        {
+            var parts = html.Split(
+                new[] { "<div class=\"shortstory\">" },
+                StringSplitOptions.None);
+
+            var index = 0;
+            for (var i = 1; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                var head = Regex.Match(
+                    part,
+                    @"<div class=""shortstoryHead"">[\s\S]*?<a[^>]+href=""(?<url>[^""]+)""[^>]*>(?<title>[\s\S]*?)</a>",
+                    RegexOptions.IgnoreCase);
+
+                if (!head.Success)
+                {
+                    continue;
+                }
+
+                var rawTitle = TextUtil.StripTags(head.Groups["title"].Value).Trim();
+                if (string.IsNullOrWhiteSpace(rawTitle))
+                {
+                    continue;
+                }
+
+                var cover = string.Empty;
+                var image = Regex.Match(
+                    part,
+                    @"<div class=""shortstoryContent"">[\s\S]*?<img[^>]+(?:src|data-src)=""(?<src>[^""]+)""",
+                    RegexOptions.IgnoreCase);
+
+                if (image.Success)
+                {
+                    cover = TextUtil.AbsoluteUrl(CurrentBase + "/", image.Groups["src"].Value);
+                }
+
+                var episodeLabel = string.Empty;
+                var range = Regex.Match(rawTitle, @"\[(?<from>\d+)-(?<to>\d+) из (?<total>\d+)\]");
+                if (range.Success)
+                {
+                    episodeLabel = range.Groups["to"].Value + " серия";
+                }
+                else
+                {
+                    var single = Regex.Match(rawTitle, @"\[(?<n>\d+) серия");
+                    if (single.Success)
+                    {
+                        episodeLabel = single.Groups["n"].Value + " серия";
+                    }
+                }
+
+                result.Items.Add(new CatalogEntry
+                {
+                    SourceId = Id,
+                    SourceName = Name,
+                    Title = OfficialTitle(rawTitle),
+                    Url = TextUtil.AbsoluteUrl(CurrentBase + "/", TextUtil.Decode(head.Groups["url"].Value)),
+                    CoverUrl = cover,
+                    Status = string.Empty,
+                    EpisodeLabel = episodeLabel,
+                    Year = string.Empty,
+                    SeasonLabel = string.Empty,
+                    Position = (page - 1) * CardsPerPage + (++index)
+                });
+            }
+        }
+
+        private static string SuTitle(string raw)
+        {
+            var text = (raw ?? string.Empty).Trim();
+            text = Regex.Replace(text, @"\s*\(\s*\d{4}\s*\)\s*$", string.Empty);
+
+            // «Детектив уже мертв, Сезон 2» → «Детектив уже мертв 2»:
+            // так карточка склеивается с DreamersCast/AnimeGO и находится на Shikimori.
+            var season = Regex.Match(
+                text,
+                @"[,\s]+сезон\s*(?<n>\d{1,2})\s*$",
+                RegexOptions.IgnoreCase);
+            if (season.Success && int.TryParse(season.Groups["n"].Value, out var number))
+            {
+                text = text.Substring(0, season.Index).Trim().TrimEnd(',', '.', '-').Trim();
+                if (number > 1)
+                {
+                    text += " " + number.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+
+            text = Regex.Replace(text, @"\s*[,:]\s*все\s+(?:серии|сезоны)\s*$", string.Empty, RegexOptions.IgnoreCase);
+
+            return Regex.Replace(text, @"\s{2,}", " ").Trim();
+        }
+
+        private void ParseSuCards(string html, int page, CatalogPageResult result)
+        {
+            var parts = html.Split(
+                new[] { "<div class=\"item item-main item-card" },
+                StringSplitOptions.None);
+
+            var index = 0;
+            for (var i = 1; i < parts.Length; i++)
+            {
+                var part = parts[i];
+
+                string url = null;
+                string rawTitle = null;
+                foreach (Match link in Regex.Matches(
+                    part,
+                    @"<a(?<attrs>[^>]*)>(?<title>[\s\S]*?)</a>",
+                    RegexOptions.IgnoreCase))
+                {
+                    var attrs = link.Groups["attrs"].Value;
+                    if (attrs.IndexOf("item-main__title", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+
+                    var href = Regex.Match(attrs, @"href=""(?<u>[^""]+)""", RegexOptions.IgnoreCase);
+                    if (href.Success)
+                    {
+                        url = TextUtil.Decode(href.Groups["u"].Value);
+                        rawTitle = TextUtil.StripTags(link.Groups["title"].Value).Trim();
+                    }
+
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(rawTitle))
+                {
+                    continue;
+                }
+
+                var cover = string.Empty;
+                var image = Regex.Match(
+                    part,
+                    @"<img[^>]+(?:src|data-src)=""(?<src>[^""]+)""",
+                    RegexOptions.IgnoreCase);
+                if (image.Success)
+                {
+                    cover = TextUtil.AbsoluteUrl(CurrentBase + "/", TextUtil.Decode(image.Groups["src"].Value));
+                }
+
+                var label = Regex.Match(
+                    part,
+                    @"class=""item__label""[^>]*>(?<text>[\s\S]*?)</div>",
+                    RegexOptions.IgnoreCase);
+
+                var type = Regex.Match(
+                    part,
+                    @"<strong>Тип анимации</strong>\s*:\s*</span>\s*(?<text>[^<]+)",
+                    RegexOptions.IgnoreCase);
+                var typeText = type.Success ? TextUtil.Decode(type.Groups["text"].Value).Trim() : string.Empty;
+                if (typeText.Equals("ТВ", StringComparison.OrdinalIgnoreCase))
+                {
+                    typeText = "Сериал";
+                }
+
+                var year = Regex.Match(
+                    part,
+                    @"<strong>Год выпуска</strong>\s*:\s*</span>\s*(?<text>\d{4})",
+                    RegexOptions.IgnoreCase);
+
+                var episodes = Regex.Match(
+                    part,
+                    @"<strong>Количество серий</strong>\s*:\s*</span>\s*(?<text>[^<]+)",
+                    RegexOptions.IgnoreCase);
+                var episodeLabel = string.Empty;
+                if (episodes.Success)
+                {
+                    var number = Regex.Match(episodes.Groups["text"].Value, @"(?<n>\d+)\s+серия");
+                    if (number.Success)
+                    {
+                        episodeLabel = number.Groups["n"].Value + " серия";
+                    }
+                }
+
+                result.Items.Add(new CatalogEntry
+                {
+                    SourceId = Id,
+                    SourceName = Name,
+                    Title = SuTitle(rawTitle),
+                    Url = TextUtil.AbsoluteUrl(CurrentBase + "/", url),
+                    CoverUrl = cover,
+                    Status = string.Empty,
+                    EpisodeLabel = episodeLabel,
+                    Year = year.Success ? year.Groups["text"].Value : string.Empty,
+                    SeasonLabel = typeText,
+                    Position = (page - 1) * CardsPerPage + (++index)
+                });
+            }
+        }
+
         private int ParsePageCount(string html)
         {
             var pagesBlock = Regex.Match(
@@ -142,12 +535,9 @@ namespace AnimeAgg.Core.Providers
                 @"class=""pagination__pages[^""]*""(?<body>[\s\S]*?)</div>",
                 RegexOptions.IgnoreCase);
 
-            if (!pagesBlock.Success)
-            {
-                return 1;
-            }
-
-            var numbers = PageNumberRegex.Matches(pagesBlock.Groups["body"].Value)
+            // Клоны (.lol) — своя разметка пагинации; официальный сайт — ссылки /page/N/.
+            var source = pagesBlock.Success ? pagesBlock.Groups["body"].Value : html;
+            var numbers = PageNumberRegex.Matches(source)
                 .Cast<Match>()
                 .Select(m => int.TryParse(m.Groups["num"].Value, out var n) ? n : 0)
                 .Where(n => n > 0)
@@ -177,7 +567,7 @@ namespace AnimeAgg.Core.Providers
                 var srcAttr = Regex.Match(imgMatch.Value, @"src=""(?<src>[^""]+)""", RegexOptions.IgnoreCase);
                 var altAttr = Regex.Match(imgMatch.Value, @"alt=""(?<alt>[^""]*)""", RegexOptions.IgnoreCase);
                 cover = srcAttr.Success
-                    ? TextUtil.AbsoluteUrl("https://animevost.lol/", srcAttr.Groups["src"].Value)
+                    ? TextUtil.AbsoluteUrl(CurrentBase + "/", srcAttr.Groups["src"].Value)
                     : string.Empty;
                 alt = altAttr.Success ? TextUtil.Decode(altAttr.Groups["alt"].Value) : string.Empty;
             }
@@ -229,7 +619,7 @@ namespace AnimeAgg.Core.Providers
                 SourceId = Id,
                 SourceName = Name,
                 Title = title,
-                Url = TextUtil.AbsoluteUrl("https://animevost.lol/", link.Groups["url"].Value),
+                Url = TextUtil.AbsoluteUrl(CurrentBase + "/", link.Groups["url"].Value),
                 CoverUrl = cover,
                 Status = statusMatch.Success ? TextUtil.Decode(statusMatch.Groups["text"].Value) : string.Empty,
                 EpisodeLabel = episodeMatch.Success ? TextUtil.Decode(episodeMatch.Groups["text"].Value) : string.Empty,
@@ -256,18 +646,65 @@ namespace AnimeAgg.Core.Providers
             {
                 ct.ThrowIfCancellationRequested();
 
-                var url = "https://animevost.lol/index.php?do=search&subaction=search" +
-                          "&search_start=" + page + "&full_search=0&story=" + encoded;
+                var path = "/index.php?do=search&subaction=search" +
+                           "&search_start=" + page + "&full_search=0&story=" + encoded;
 
                 string html;
                 try
                 {
-                    html = await Http.GetStringAsync(url, "https://animevost.lol/", null, ct).ConfigureAwait(false);
+                    html = await GetFromMirrorsAsync(path, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine("[animevost] search page " + page + ": " + ex.Message);
                     break;
+                }
+
+                if (SuCardMarkerRegex.IsMatch(html))
+                {
+                    var suPage = new CatalogPageResult { Page = 1, TotalPages = 1 };
+                    ParseSuCards(html, 1, suPage);
+
+                    var suAdded = 0;
+                    foreach (var entry in suPage.Items)
+                    {
+                        if (seen.Add(entry.Url))
+                        {
+                            result.Add(entry);
+                            suAdded++;
+                        }
+                    }
+
+                    if (suAdded == 0)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (html.IndexOf("tcard", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    html.IndexOf("shortstory", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var officialPage = new CatalogPageResult { Page = 1, TotalPages = 1 };
+                    ParseOfficialCards(html, 1, officialPage);
+
+                    var officialAdded = 0;
+                    foreach (var entry in officialPage.Items)
+                    {
+                        if (seen.Add(entry.Url))
+                        {
+                            result.Add(entry);
+                            officialAdded++;
+                        }
+                    }
+
+                    if (officialAdded == 0)
+                    {
+                        break;
+                    }
+
+                    continue;
                 }
 
                 var cards = CardRegex.Matches(html);
@@ -305,7 +742,7 @@ namespace AnimeAgg.Core.Providers
         {
             try
             {
-                var html = await Http.GetStringAsync(detailUrl, "https://animevost.lol/", null, ct)
+                var html = await GetFromMirrorsAsync(PathOf(detailUrl), ct)
                     .ConfigureAwait(false);
 
                 var block = Regex.Match(
@@ -322,6 +759,15 @@ namespace AnimeAgg.Core.Providers
                         @"<meta\s+property=""og:description""\s+content=""(?<v>[^""]*)""",
                         RegexOptions.IgnoreCase);
                     text = og.Success ? TextUtil.Decode(og.Groups["v"].Value) : string.Empty;
+                }
+
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    var meta = Regex.Match(
+                        html,
+                        @"<meta\s+name=""description""\s+content=""(?<v>[^""]*)""",
+                        RegexOptions.IgnoreCase);
+                    text = meta.Success ? TextUtil.Decode(meta.Groups["v"].Value) : string.Empty;
                 }
 
                 return Trim(text, 4000);
@@ -346,23 +792,106 @@ namespace AnimeAgg.Core.Providers
 
         public async Task<PlaybackInfo> GetPlaybackInfoAsync(string detailUrl, CancellationToken ct)
         {
-            var html = await Http.GetStringAsync(detailUrl, "https://animevost.lol/", null, ct).ConfigureAwait(false);
+            var path = PathOf(detailUrl);
+            var html = await GetFromMirrorsAsync(
+                    path,
+                    ct,
+                    pageHtml => pageHtml.IndexOf("og:title", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                pageHtml.IndexOf("video-player", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                pageHtml.IndexOf("kodikplayer.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                .ConfigureAwait(false);
+            detailUrl = CurrentBase + path;
 
             var ogTitle = Regex.Match(
                 html,
                 @"<meta\s+property=""og:title""\s+content=""(?<title>[^""]*)""",
                 RegexOptions.IgnoreCase);
 
+            var title = ogTitle.Success ? TextUtil.Decode(ogTitle.Groups["title"].Value) : string.Empty;
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                var h1 = Regex.Match(html, @"<h1[^>]*>(?<title>[\s\S]*?)</h1>", RegexOptions.IgnoreCase);
+                if (h1.Success)
+                {
+                    title = TextUtil.StripTags(h1.Groups["title"].Value);
+                    title = Regex.Replace(title, @"\s+смотреть\s+онлайн.*$", string.Empty, RegexOptions.IgnoreCase);
+                }
+            }
+
             var info = new PlaybackInfo
             {
                 SourceId = Id,
                 SiteUrl = detailUrl,
-                Title = ogTitle.Success ? TextUtil.Decode(ogTitle.Groups["title"].Value) : string.Empty
+                Title = title.Trim()
             };
+
+            if (IsSuBase(CurrentBase))
+            {
+                info.Title = SuTitle(info.Title);
+            }
 
             // У анонса на странице источника явно указан статус «Анонс».
             if (AnnouncementUtil.HasAnnouncementStatus(html))
             {
+                info.Announcement = true;
+                return info;
+            }
+
+            // Официальный сайт (DLE): серии лежат в var data = {"1 серия":"<id>", ...},
+            // поток отдаёт /getlink.php?id=<id>.
+            var dataMatch = Regex.Match(html, @"var\s+data\s*=\s*(?<json>\{[\s\S]*?\});");
+            if (dataMatch.Success)
+            {
+                info.Title = OfficialTitle(info.Title);
+
+                Dictionary<string, object> episodes = null;
+                var rawEpisodes = Regex.Replace(dataMatch.Groups["json"].Value, @",\s*}", "}");
+                try
+                {
+                    episodes = _json.Deserialize<Dictionary<string, object>>(rawEpisodes);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine("[animevost] official data: " + ex.Message);
+                }
+
+                var officialPlaylist = new Playlist { TitleName = info.Title, IsSerial = true };
+
+                if (episodes != null)
+                {
+                    foreach (var pair in episodes)
+                    {
+                        var episodeId = Convert.ToString(pair.Value, CultureInfo.InvariantCulture);
+                        if (string.IsNullOrWhiteSpace(episodeId))
+                        {
+                            continue;
+                        }
+
+                        var number = 0;
+                        var numberMatch = Regex.Match(pair.Key ?? string.Empty, @"(\d+)");
+                        if (numberMatch.Success)
+                        {
+                            int.TryParse(numberMatch.Groups[1].Value, out number);
+                        }
+
+                        officialPlaylist.Items.Add(new PlaylistItem
+                        {
+                            VkId = "vost|" + episodeId,
+                            Name = pair.Key,
+                            VoiceStudio = "AnimeVost",
+                            VoiceType = string.Empty,
+                            Season = 1,
+                            Episode = number
+                        });
+                    }
+                }
+
+                if (officialPlaylist.Items.Count > 0)
+                {
+                    _playlists[detailUrl] = officialPlaylist;
+                    return info;
+                }
+
                 info.Announcement = true;
                 return info;
             }
@@ -477,7 +1006,7 @@ namespace AnimeAgg.Core.Providers
                     continue;
                 }
 
-                urls.Add(TextUtil.AbsoluteUrl("https://animevost.lol/", url));
+                urls.Add(TextUtil.AbsoluteUrl(CurrentBase + "/", url));
             }
 
             return urls.FirstOrDefault(url => url.IndexOf("kodik", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -565,7 +1094,7 @@ namespace AnimeAgg.Core.Providers
                     Uri.EscapeDataString(info.TitleId),
                     Uri.EscapeDataString(info.Aggregator ?? "mali"));
 
-                var json = await Http.GetStringAsync(url, info.SiteUrl, "https://animevost.lol", ct).ConfigureAwait(false);
+                var json = await Http.GetStringAsync(url, info.SiteUrl, CurrentBase, ct).ConfigureAwait(false);
                 var root = _json.Deserialize<Dictionary<string, object>>(json);
                 var playlist = new Playlist
                 {
@@ -630,14 +1159,62 @@ namespace AnimeAgg.Core.Providers
             return new VideoSources();
         }
 
+        /// <summary>
+        /// CVH иногда отдаёт ссылку okcdn.ru без завершающего параметра, и CDN
+        /// отвечает 400. Добавляем безопасный хвост — ссылка начинает играть.
+        /// </summary>
+        private static string NormalizeStreamUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url) ||
+                url.IndexOf("okcdn.ru", StringComparison.OrdinalIgnoreCase) < 0 ||
+                url.IndexOf("_=1", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return url;
+            }
+
+            return url + (url.IndexOf('?') >= 0 ? "&" : "?") + "_=1";
+        }
+
+        private async Task<VideoSources> LoadOfficialSourcesAsync(string episodeId, CancellationToken ct)
+        {
+            var url = CurrentBase + "/getlink.php?id=" + Uri.EscapeDataString(episodeId);
+            var text = await Http.GetStringAsync(url, CurrentBase + "/", CurrentBase, ct).ConfigureAwait(false);
+
+            var result = new VideoSources();
+
+            foreach (var raw in (text ?? string.Empty).Split(new[] { " or " }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var link = TextUtil.Decode(raw.Trim());
+                if (!link.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                result.Qualities.Add(new VideoQuality
+                {
+                    Key = "official",
+                    Label = result.Qualities.Count == 0 ? "MP4" : "MP4 (зеркало)",
+                    Height = 0,
+                    Url = link
+                });
+            }
+
+            return result;
+        }
+
         private async Task<VideoSources> LoadSourcesAsync(string vkId, CancellationToken ct)
         {
+            if (vkId != null && vkId.StartsWith("vost|", StringComparison.Ordinal))
+            {
+                return await LoadOfficialSourcesAsync(vkId.Substring(5), ct).ConfigureAwait(false);
+            }
+
             if (KodikClient.IsKodik(vkId))
             {
                 return await KodikClient.GetSourcesAsync(vkId, ct).ConfigureAwait(false);
             }
             var url = PlayerApi + "/player/sv/video/" + Uri.EscapeDataString(vkId);
-            var json = await Http.GetStringAsync(url, "https://animevost.lol/", "https://animevost.lol", ct).ConfigureAwait(false);
+            var json = await Http.GetStringAsync(url, CurrentBase + "/", CurrentBase, ct).ConfigureAwait(false);
             var root = _json.Deserialize<Dictionary<string, object>>(json);
 
             var sources = JsonUtil.GetDictionary(root, "sources");
@@ -660,7 +1237,7 @@ namespace AnimeAgg.Core.Providers
                     Key = quality.Key,
                     Label = quality.Label,
                     Height = quality.Height,
-                    Url = streamUrl,
+                    Url = NormalizeStreamUrl(streamUrl),
                     Size = JsonUtil.GetLong(root, "size")
                 });
             }

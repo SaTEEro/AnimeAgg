@@ -119,7 +119,7 @@
     /* ------------------------- Shikimori ------------------------- */
 
     const SHIKI_API = 'https://shikimori.io/api';
-    const SHIKI_KEY = 'animeagg.shiki.v7';
+    const SHIKI_KEY = 'animeagg.shiki.v9';
     const SHIKI_DESC_KEY = 'animeagg.shiki.desc.v1';
     const SHIKI_PAGE_KEY = 'animeagg.shiki.pages.v1';
     const SHIKI_GENRES_KEY = 'animeagg.shiki.genres.v2';
@@ -140,6 +140,7 @@
         let onChange = null;
         let pages = {};
         let origins = Object.create(null);
+        let hints = Object.create(null);
 
         try {
             map = JSON.parse(localStorage.getItem(SHIKI_KEY) || '{}') || {};
@@ -274,13 +275,46 @@
             return (2 * common) / (left.length + right.length);
         }
 
-        function pickTitle(list, normalized) {
+        function hintKind(source) {
+            const text = normalize((source && source.season) || '');
+            if (!text) {
+                return '';
+            }
+
+            if (text.indexOf('фильм') >= 0 || text.indexOf('movie') >= 0) {
+                return 'movie';
+            }
+
+            if (text.indexOf('ona') >= 0) {
+                return 'ona';
+            }
+
+            if (text.indexOf('ova') >= 0) {
+                return 'ova';
+            }
+
+            if (text.indexOf('спешл') >= 0 || text.indexOf('special') >= 0) {
+                return 'special';
+            }
+
+            if (text === 'tv' || text.indexOf('сериал') >= 0) {
+                return 'tv';
+            }
+
+            return '';
+        }
+
+        function pickTitle(list, normalized, hint) {
             const ANIME_KIND_RANK = { tv: 5, ona: 4, ova: 3, movie: 2, special: 1, music: 0 };
             let best = null;
             let bestScore = 0;
             let bestRank = -Infinity;
 
-            list.forEach((anime) => {
+            // Тип из источника (фильм/сериал) помогает выбрать правильную запись.
+            const preferred = hint ? list.filter((anime) => anime && anime.kind === hint) : [];
+            const pool = preferred.length > 0 ? preferred : list;
+
+            pool.forEach((anime) => {
                 const variants = [anime.russian, anime.name, anime.english, anime.japanese]
                     .concat(anime.synonyms || [])
                     .filter(Boolean);
@@ -726,9 +760,40 @@
                 return await findAniList(title);
             }
 
-            const match = pickTitle(list, normalized);
+            const hint = hints[normalized];
+            const match = pickTitle(list, normalized, hint);
             if (!match) {
                 return await findAniList(title);
+            }
+
+            // Источник говорит «фильм», а Shikimori нашёл только сериал —
+            // не подставляем 12 серий фильму.
+            if (hint === 'movie' && match.kind !== 'movie') {
+                return {
+                    id: 'source:' + normalized,
+                    provider: 'source',
+                    name: title,
+                    russian: title,
+                    kind: 'movie',
+                    status: '',
+                    episodes: 1,
+                    episodesAired: 1,
+                    duration: 0,
+                    rating: '',
+                    score: 0,
+                    airedOn: '',
+                    releasedOn: '',
+                    nextEpisodeAt: '',
+                    licenseName: '',
+                    source: '',
+                    premiere: '',
+                    synonyms: [],
+                    genres: [],
+                    themes: [],
+                    studios: [],
+                    image: '',
+                    at: Date.now()
+                };
             }
 
             // Shikimori скрывает часть тайтлов в РФ и отдаёт вместо них мини-аниме
@@ -878,8 +943,8 @@
                 return;
             }
 
-            // У записей из AniList нет связанного/авторов/героев Shikimori.
-            if (entry.provider === 'anilist') {
+            // У записей из AniList/источника нет связанного/авторов/героев Shikimori.
+            if (entry.provider === 'anilist' || entry.provider === 'source') {
                 callback({ at: Date.now(), related: [], staff: [], characters: [] });
                 return;
             }
@@ -968,6 +1033,11 @@
                     const source = (entry.sources || [])[0];
                     if (key && source && source.url && !origins[key]) {
                         origins[key] = { url: source.url, sourceId: source.sourceId || '' };
+                    }
+
+                    const hint = hintKind(entry) || hintKind(source);
+                    if (key && hint && !hints[key]) {
+                        hints[key] = hint;
                     }
 
                     titles.push(entry.title);
@@ -1202,7 +1272,7 @@
                         return;
                     }
 
-                    if (entry.provider === 'anilist') {
+                    if (entry.provider === 'anilist' || entry.provider === 'source') {
                         callback('');
                         return;
                     }
@@ -2167,11 +2237,15 @@
             : null;
 
         // Для открытия предпочитаем источник с сериями, а не встроенный
-        // трейлер/анонс без списка эпизодов.
+        // трейлер/анонс без списка эпизодов. Чем больше номер серии — тем выше.
         const sourceScore = (source) => {
-            let score = source.episode ? 3 : 0;
+            let score = parseEpisodeNumber(source.episode) * 2;
+            if ((source.episode || '').trim()) {
+                score += 200;
+            }
+
             if (normalize(source.status) === 'анонс') {
-                score -= 4;
+                score -= 1000;
             }
 
             return score;

@@ -372,6 +372,17 @@ namespace AnimeAgg.Core.Providers
             var content = await LoadPlayerContentAsync(animeId, detailUrl, ct).ConfigureAwait(false);
             var providers = ParseProviders(content);
 
+            // Сколько серий заявлено на странице (по расписанию серий).
+            var expectedEpisodes = 0;
+            foreach (Match number in Regex.Matches(html, @"data-number=""(?<n>\d+)"""))
+            {
+                int value;
+                if (int.TryParse(number.Groups["n"].Value, out value) && value > expectedEpisodes)
+                {
+                    expectedEpisodes = value;
+                }
+            }
+
             var info = new PlaybackInfo
             {
                 SourceId = Id,
@@ -393,32 +404,109 @@ namespace AnimeAgg.Core.Providers
                     _detailEmbed[detailUrl] = fallback.Url;
                 }
 
-                // Сначала пробуем CVH — он отдаёт прямые потоки, которые играет наш плеер.
-                var cvh = providers.FirstOrDefault(p =>
-                    string.Equals(p.Slug, "cvh", StringComparison.OrdinalIgnoreCase));
+                // CVH — прямые потоки для нашего плеера. На странице может быть
+                // несколько CVH-плееров (озвучек): собираем серии со всех.
+                var cvhProviders = providers
+                    .Where(p => string.Equals(p.Slug, "cvh", StringComparison.OrdinalIgnoreCase) &&
+                                !string.IsNullOrEmpty(p.Url))
+                    .ToList();
 
-                if (cvh != null && !string.IsNullOrEmpty(cvh.Url))
+                if (cvhProviders.Count > 0)
                 {
-                    var target = await TryLoadCvhAsync(cvh.Url, detailUrl, ct).ConfigureAwait(false);
-                    if (target != null)
-                    {
-                        info.TitleId = target.TitleId;
-                        info.PublisherId = target.PublisherId;
-                        info.Aggregator = target.Aggregator;
+                    var merged = new Playlist { TitleName = info.Title, IsSerial = true };
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    CvhTarget first = null;
 
-                        var playlist = await TryLoadPlaylistAsync(info, ct).ConfigureAwait(false);
-                        if (playlist != null && playlist.Items.Count > 0)
+                    foreach (var provider in cvhProviders)
+                    {
+                        ct.ThrowIfCancellationRequested();
+
+                        var target = await TryLoadCvhAsync(provider.Url, detailUrl, ct).ConfigureAwait(false);
+                        if (target == null)
                         {
-                            _playlists[detailUrl] = playlist;
-                            RegisterFallback(playlist, fallback.Url);
-                            return info;
+                            continue;
                         }
 
-                        // CVH-плеер есть, но видео в нём нет — переходим к встроенному.
-                        info.TitleId = null;
-                        info.PublisherId = null;
-                        info.Aggregator = null;
+                        if (first == null)
+                        {
+                            first = target;
+                        }
+
+                        var probe = new PlaybackInfo
+                        {
+                            SiteUrl = info.SiteUrl,
+                            Title = info.Title,
+                            TitleId = target.TitleId,
+                            PublisherId = target.PublisherId,
+                            Aggregator = target.Aggregator
+                        };
+
+                        var playlist = await TryLoadPlaylistAsync(probe, ct).ConfigureAwait(false);
+                        if (playlist == null || playlist.Items.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        merged.IsSerial = playlist.IsSerial;
+                        foreach (var item in playlist.Items)
+                        {
+                            if (seen.Add(item.VkId))
+                            {
+                                merged.Items.Add(item);
+                            }
+                        }
                     }
+
+                    if (merged.Items.Count > 0 && first != null)
+                    {
+                        // Если плейлист источника короче списка серий на странице —
+                        // сначала пробуем Kodik нативно (наш плеер), затем встроенный плеер.
+                        if (expectedEpisodes > 0 && CountPlaylistEpisodes(merged) < expectedEpisodes)
+                        {
+                            if (string.Equals(fallback.Slug, "kodik", StringComparison.OrdinalIgnoreCase) &&
+                                !string.IsNullOrEmpty(fallback.Url))
+                            {
+                                var kodik = await KodikClient.LoadAsync(fallback.Url, info.Title, ct).ConfigureAwait(false);
+                                if (kodik != null && CountKodikEpisodes(kodik) > CountPlaylistEpisodes(merged))
+                                {
+                                    _kodik[detailUrl] = kodik;
+                                    info.Aggregator = "kodik";
+                                    return info;
+                                }
+                            }
+
+                            if (!string.IsNullOrEmpty(fallback.Url))
+                            {
+                                info.EmbedUrl = fallback.Url;
+                                return info;
+                            }
+                        }
+
+                        // Если на странице есть Kodik и у него серий больше — играем Kodik.
+                        if (string.Equals(fallback.Slug, "kodik", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrEmpty(fallback.Url))
+                        {
+                            var kodik = await KodikClient.LoadAsync(fallback.Url, info.Title, ct).ConfigureAwait(false);
+                            if (kodik != null && CountKodikEpisodes(kodik) > CountPlaylistEpisodes(merged))
+                            {
+                                _kodik[detailUrl] = kodik;
+                                info.Aggregator = "kodik";
+                                return info;
+                            }
+                        }
+
+                        info.TitleId = first.TitleId;
+                        info.PublisherId = first.PublisherId;
+                        info.Aggregator = first.Aggregator;
+                        _playlists[detailUrl] = merged;
+                        RegisterFallback(merged, fallback.Url);
+                        return info;
+                    }
+
+                    // CVH-плееры есть, но видео в них нет — переходим к встроенному.
+                    info.TitleId = null;
+                    info.PublisherId = null;
+                    info.Aggregator = null;
                 }
 
                 // Иначе — встроенный плеер сайта (Kodik / AniBoom).
@@ -626,6 +714,33 @@ namespace AnimeAgg.Core.Providers
             return playlist ?? new Playlist { TitleName = info.Title, IsSerial = true };
         }
 
+        private static int CountPlaylistEpisodes(Playlist playlist)
+        {
+            if (playlist == null || playlist.Items.Count == 0)
+            {
+                return 0;
+            }
+
+            return playlist.Items
+                .Select(item => item.Season + ":" + item.Episode)
+                .Distinct()
+                .Count();
+        }
+
+        private static int CountKodikEpisodes(KodikClient.KodikSerial serial)
+        {
+            if (serial == null)
+            {
+                return 0;
+            }
+
+            return serial.Translations
+                .SelectMany(translation => translation.Episodes)
+                .Select(episode => episode.Number)
+                .Distinct()
+                .Count();
+        }
+
         private static Playlist BuildKodikPlaylist(KodikClient.KodikSerial serial, string title)
         {
             var playlist = new Playlist
@@ -773,13 +888,29 @@ namespace AnimeAgg.Core.Providers
                     Key = quality.Key,
                     Label = quality.Label,
                     Height = quality.Height,
-                    Url = streamUrl
+                    Url = NormalizeStreamUrl(streamUrl)
                 });
             }
 
             // Лучшее доступное качество — первым.
             sources.Qualities.Sort((a, b) => b.Height.CompareTo(a.Height));
             return sources;
+        }
+
+        /// <summary>
+        /// CVH иногда отдаёт ссылку okcdn.ru без завершающего параметра, и CDN
+        /// отвечает 400. Добавляем безопасный хвост — ссылка начинает играть.
+        /// </summary>
+        private static string NormalizeStreamUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url) ||
+                url.IndexOf("okcdn.ru", StringComparison.OrdinalIgnoreCase) < 0 ||
+                url.IndexOf("_=1", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return url;
+            }
+
+            return url + (url.IndexOf('?') >= 0 ? "&" : "?") + "_=1";
         }
 
         /* ----------------------------- Описание ----------------------------- */

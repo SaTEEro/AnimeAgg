@@ -43,7 +43,7 @@ namespace AnimeAgg.Core.Services
     /// </summary>
     public sealed class CatalogService
     {
-        private const int CacheVersion = 5;
+        private const int CacheVersion = 7;
         private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(3);
 
         private readonly IReadOnlyList<IAnimeProvider> _providers;
