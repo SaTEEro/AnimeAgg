@@ -170,15 +170,32 @@ namespace AnimeAgg.App
 
         private void TryEnableRoundedCorners()
         {
+            SetWindowChrome(false);
+        }
+
+        /// <summary>
+        /// В полноэкранном режиме убираем скругление и 1px рамку DWM,
+        /// из-за которой по краям экрана оставалась тонкая полоса.
+        /// </summary>
+        private void SetWindowChrome(bool fullscreen)
+        {
             try
             {
-                // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (Windows 11)
-                var preference = 2;
-                DwmSetWindowAttribute(Handle, 33, ref preference, sizeof(int));
+                // DWMWA_WINDOW_CORNER_PREFERENCE = 33
+                // DWMWCP_ROUND = 2, DWMWCP_DONOTROUND = 1
+                var corners = fullscreen ? 1 : 2;
+                DwmSetWindowAttribute(Handle, 33, ref corners, sizeof(int));
+
+                // DWMWA_BORDER_COLOR = 34
+                // DWMWA_COLOR_NONE = 0xFFFFFFFE, DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
+                var border = fullscreen
+                    ? unchecked((int)0xFFFFFFFE)
+                    : unchecked((int)0xFFFFFFFF);
+                DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
             }
             catch
             {
-                // на Windows 10 атрибут отсутствует — это нормально
+                // на Windows 10 атрибуты отсутствуют — это нормально
             }
         }
 
@@ -405,11 +422,13 @@ namespace AnimeAgg.App
                 Bounds = screen.Bounds;
                 TopMost = true;
                 _isFullscreen = true;
+                SetWindowChrome(true);
             }
             else
             {
                 _isFullscreen = false;
                 TopMost = false;
+                SetWindowChrome(false);
 
                 if (_restoreBounds.Width > 0 && _restoreBounds.Height > 0)
                 {

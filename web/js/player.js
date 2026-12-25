@@ -20,7 +20,6 @@
     };
 
     const STORAGE_VOICE = 'animeagg.voice';
-    const STORAGE_QUALITY = 'animeagg.quality';
     const STORAGE_VOLUME = 'animeagg.volume';
     const STORAGE_PROGRESS = 'animeagg.progress:';
     const STORAGE_RESUME = 'animeagg.resume.v1:';
@@ -31,6 +30,8 @@
     let request = null;
     let qualities = [];
     let currentVkId = null;
+    let currentVoice = '';
+    let titleVoice = '';
     let failedQualities = null;
     let currentSeason = 1;
     let currentEpisode = 1;
@@ -57,22 +58,6 @@
     function setPreferredVoice(value) {
         try {
             localStorage.setItem(STORAGE_VOICE, value || '');
-        } catch (error) {
-            /* noop */
-        }
-    }
-
-    function getPreferredQuality() {
-        try {
-            return Number(localStorage.getItem(STORAGE_QUALITY) || 0) || 0;
-        } catch (error) {
-            return 0;
-        }
-    }
-
-    function setPreferredQuality(height) {
-        try {
-            localStorage.setItem(STORAGE_QUALITY, String(height || 0));
         } catch (error) {
             /* noop */
         }
@@ -233,8 +218,7 @@
         const id = bookmarkId();
         const active = !!(id && window.AppBookmarks && window.AppBookmarks.has(id));
         el.bmBtn.classList.toggle('is-active', active);
-        el.bmBtn.title = active ? 'Убрать из закладок' : 'Добавить в закладки';
-        el.bmBtn.setAttribute('aria-label', el.bmBtn.title);
+        el.bmBtn.setAttribute('aria-label', active ? 'Убрать из закладок' : 'Добавить в закладки');
     }
 
     /* ------------------------- Позиция просмотра ------------------------- */
@@ -286,8 +270,32 @@
                 s: currentSeason,
                 e: currentEpisode,
                 t: Math.max(0, Math.round(Number(time) || 0)),
+                v: currentVkId || '',
+                vn: titleVoice || currentVoice || '',
+                src: info && info.sourceId ? info.sourceId : '',
                 at: Date.now()
             }));
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    /// Обновляет источник в уже сохранённой позиции, не трогая серию и время.
+    function rememberResumeSource() {
+        const key = resumeKey();
+        if (!key || !info || !info.sourceId) {
+            return;
+        }
+
+        try {
+            const data = JSON.parse(localStorage.getItem(key) || 'null');
+            if (!data || !Number.isFinite(Number(data.e))) {
+                return;
+            }
+
+            data.src = info.sourceId;
+            data.at = Date.now();
+            localStorage.setItem(key, JSON.stringify(data));
         } catch (error) {
             /* noop */
         }
@@ -438,8 +446,28 @@
             return null;
         }
 
-        const preferred = getPreferredVoice();
-        let selected = group.voices.find((voice) => voice.studio === preferred || voice.label === preferred);
+        let selected = null;
+        const saved = pendingTitleResume;
+
+        // При открытии тайтла сначала берём сохранённую озвучку именно
+        // для этой серии/тайтла, затем общую предпочтительную.
+        if (saved) {
+            selected = group.voices.find((voice) => saved.v && voice.vkId === saved.v) ||
+                group.voices.find((voice) =>
+                    saved.vn && (voice.studio === saved.vn || voice.label === saved.vn));
+        }
+
+        if (!selected && titleVoice) {
+            selected = group.voices.find((voice) =>
+                voice.studio === titleVoice || voice.label === titleVoice);
+        }
+
+        if (!selected) {
+            const preferred = getPreferredVoice();
+            selected = group.voices.find((voice) =>
+                voice.studio === preferred || voice.label === preferred);
+        }
+
         if (!selected) {
             selected = group.voices[0];
         }
@@ -452,6 +480,8 @@
             'value'
         );
 
+        currentVoice = selected.studio || selected.label || '';
+        titleVoice = currentVoice;
         el.voiceSelect.disabled = group.voices.length <= 1;
         return selected;
     }
@@ -564,16 +594,10 @@
     }
 
     function applyQualities() {
-        const preferred = getPreferredQuality();
-        let selected = qualities.find((quality) => Number(quality.height) === preferred);
-        if (!selected && qualities.length > 0) {
-            // Ближайшее доступное качество (например, при сохранённых 144p
-            // у Kodik есть только 360p/480p/720p).
-            selected = qualities.reduce((best, quality) =>
-                Math.abs(Number(quality.height) - preferred) < Math.abs(Number(best.height) - preferred)
-                    ? quality
-                    : best, qualities[0]);
-        }
+        // По умолчанию всегда выбираем максимальное доступное качество.
+        // Пользователь может переключить его вручную для текущего потока.
+        let selected = qualities.reduce((best, quality) =>
+            Number(quality.height) > Number(best.height) ? quality : best, qualities[0]);
 
         if (!selected) {
             selected = qualities[0];
@@ -588,7 +612,6 @@
         );
 
         el.qualitySelect.disabled = qualities.length <= 1;
-        setPreferredQuality(selected.height);
         return selected;
     }
 
@@ -767,6 +790,7 @@
         renderSeasons();
         renderEpisodes();
         applyEpisode(true);
+        saveTitleResume(0);
     }
 
     function showControls() {
@@ -920,16 +944,20 @@
         });
 
         el.seasonSelect.addEventListener('change', () => {
+            saveProgress(true);
             currentSeason = Number(el.seasonSelect.value);
             const episodes = info.episodes.filter((episode) => episode.season === currentSeason);
             currentEpisode = episodes.length > 0 ? episodes[0].episode : 1;
             renderEpisodes();
             applyEpisode(true);
+            saveTitleResume(0);
         });
 
         el.episodeSelect.addEventListener('change', () => {
+            saveProgress(true);
             currentEpisode = Number(el.episodeSelect.value);
             applyEpisode(true);
+            saveTitleResume(0);
         });
 
         el.voiceSelect.addEventListener('change', () => {
@@ -938,6 +966,9 @@
             if (voice) {
                 setPreferredVoice(voice.studio);
                 currentVkId = voice.vkId;
+                titleVoice = voice.studio || voice.label || '';
+                currentVoice = titleVoice;
+                saveProgress(true);
 
                 const previousId = cacheId;
                 cacheId = '';
@@ -958,7 +989,6 @@
                 return;
             }
 
-            setPreferredQuality(height);
             currentQuality = quality;
             if (failedQualities) {
                 failedQualities.delete(height);
@@ -1046,12 +1076,32 @@
             }
 
             const target = event.target;
-            if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+            const tag = target && target.tagName;
+            const textField = target && (target.isContentEditable ||
+                tag === 'TEXTAREA' ||
+                (tag === 'INPUT' && /^(text|search|email|password|url|tel|number)$/i.test(target.type || 'text')));
+
+            if (textField) {
+                return;
+            }
+
+            // Пробел работает как play/pause даже если фокус на кнопке,
+            // селекте или ползунке плеера — в том числе в полноэкранном режиме.
+            if (event.code === 'Space' || event.key === ' ') {
+                event.preventDefault();
+                if (!event.repeat) {
+                    el.playBtn.click();
+                    showControls();
+                }
+
+                return;
+            }
+
+            if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
                 return;
             }
 
             switch (event.key) {
-                case ' ':
                 case 'k':
                     event.preventDefault();
                     el.playBtn.click();
@@ -1104,9 +1154,11 @@
         document.body.classList.toggle('is-fullscreen', on);
         if (!on) {
             document.body.classList.remove('is-idle');
+        } else {
+            showControls();
         }
 
-        el.fsBtn.title = on ? 'Выйти из полноэкранного режима (F)' : 'Во весь экран (F)';
+        el.fsBtn.setAttribute('aria-label', on ? 'Выйти из полноэкранного режима' : 'Во весь экран');
         Bridge.send('window.fullscreen', { on: on });
     }
 
@@ -1470,7 +1522,7 @@
 
                 const active = window.AppBookmarks.toggle(entry);
                 el.bmBtn.classList.toggle('is-active', active);
-                el.bmBtn.title = active ? 'Убрать из закладок' : 'Добавить в закладки';
+                el.bmBtn.setAttribute('aria-label', active ? 'Убрать из закладок' : 'Добавить в закладки');
             });
             el.siteLink.addEventListener('click', () => {
                 if (info && info.siteUrl) {
@@ -1488,6 +1540,8 @@
             info = null;
             qualities = [];
             currentVkId = null;
+            currentVoice = '';
+            titleVoice = '';
             currentSeason = 1;
             currentEpisode = 1;
             pendingResume = null;
@@ -1547,6 +1601,7 @@
             }
 
             info = message;
+            rememberResumeSource();
             el.title.textContent = info.title || 'Без названия';
             updateBookmarkUi();
             renderAbout();
@@ -1658,6 +1713,8 @@
             }
 
             pendingTitleResume = resume;
+            titleVoice = resume && resume.vn ? resume.vn : '';
+            currentVoice = titleVoice;
             currentSeason = target.season;
             currentEpisode = target.episode;
 

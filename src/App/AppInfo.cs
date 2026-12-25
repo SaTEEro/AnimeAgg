@@ -3,7 +3,7 @@ namespace AnimeAgg.App
     /// <summary>Общие сведения о сборке приложения.</summary>
     internal static class AppInfo
     {
-        public const string Version = "1.2.3";
+        public const string Version = "1.2.4";
 
         public const string RepoOwner = "SaTEEro";
         public const string RepoName = "AnimeAgg";

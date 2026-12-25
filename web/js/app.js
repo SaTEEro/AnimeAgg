@@ -2858,6 +2858,25 @@
         return found;
     }
 
+    function savedSourceFor(item) {
+        if (!item || !item.title || !window.AppBookmarks) {
+            return null;
+        }
+
+        try {
+            const key = 'animeagg.resume.v1:' + window.AppBookmarks.normalize(item.title);
+            const data = JSON.parse(localStorage.getItem(key) || 'null');
+            if (!data || !data.src) {
+                return null;
+            }
+
+            return (item.sources || []).find((source) =>
+                source && source.url && source.sourceId === data.src) || null;
+        } catch (error) {
+            return null;
+        }
+    }
+
     function applyRoute() {
         const hash = location.hash || '#/';
         const queryIndex = hash.indexOf('?');
@@ -3395,8 +3414,20 @@
                 return;
             }
 
-            const url = target.getAttribute('data-url');
-            const sourceId = target.getAttribute('data-source') || 'animevost';
+            let url = target.getAttribute('data-url');
+            let sourceId = target.getAttribute('data-source') || 'animevost';
+
+            // Клик по самой карточке открывает сохранённый источник.
+            // Клик по конкретной кнопке источника — всегда явный выбор.
+            if (!target.classList.contains('src')) {
+                const item = findItem(url);
+                const saved = savedSourceFor(item);
+                if (saved) {
+                    sourceId = saved.sourceId;
+                    url = saved.url;
+                }
+            }
+
             if (url) {
                 navigate(watchHash(sourceId, url));
             }

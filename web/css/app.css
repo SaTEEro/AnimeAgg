@@ -994,6 +994,7 @@ body.is-bookmarks .card__fav {
 /* ----------------------------- Полноэкранный плеер ----------------------------- */
 
 body.is-fullscreen .topbar,
+body.is-fullscreen .window-tabs,
 body.is-fullscreen .tabsbar,
 body.is-fullscreen .filterbar,
 body.is-fullscreen .player__head,
@@ -1008,6 +1009,7 @@ body.is-player .filterbar {
 
 body.is-fullscreen {
     overflow: hidden;
+    background: #000;
 }
 
 body.is-fullscreen.is-idle {
@@ -1022,6 +1024,10 @@ body.is-fullscreen .view--player,
 body.is-fullscreen .player {
     height: 100vh;
     padding: 0;
+}
+
+body.is-fullscreen .view--player {
+    overflow: hidden;
 }
 
 body.is-fullscreen .stage {
