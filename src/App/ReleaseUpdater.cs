@@ -90,6 +90,33 @@ namespace AnimeAgg.App
             }
         }
 
+        /// <summary>Текст релиза с GitHub — показывается после обновления.</summary>
+        public static async Task<string> GetNotesAsync(string version, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(version))
+            {
+                return null;
+            }
+
+            try
+            {
+                var url = "https://api.github.com/repos/" + AppInfo.RepoOwner + "/" +
+                          AppInfo.RepoName + "/releases/tags/v" + Uri.EscapeDataString(version.Trim());
+                var json = await Http.GetStringAsync(url, null, null, ct).ConfigureAwait(false);
+                var root = Json.Deserialize<Dictionary<string, object>>(json);
+                return root == null ? null : JsonUtil.GetString(root, "body");
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[release-notes] " + ex.Message);
+                return null;
+            }
+        }
+
         public static async Task<string> DownloadAsync(UpdateInfo info, CancellationToken ct)
         {
             if (info == null || string.IsNullOrWhiteSpace(info.DownloadUrl))

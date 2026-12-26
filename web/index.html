@@ -249,6 +249,22 @@
 
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
+<div class="changelog" id="changelogModal" role="dialog" aria-modal="true" aria-labelledby="changelogTitle" hidden>
+    <div class="changelog__box">
+        <div class="changelog__head">
+            <div>
+                <div class="changelog__kicker">Обновление приложения</div>
+                <h2 class="changelog__title" id="changelogTitle">Что нового</h2>
+            </div>
+            <button class="changelog__close" id="changelogClose" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <div class="changelog__body" id="changelogBody"></div>
+        <div class="changelog__foot">
+            <button class="btn" id="changelogOk" type="button">ОК</button>
+        </div>
+    </div>
+</div>
+
 <script src="vendor/hls.min.js"></script>
 <script src="js/bridge.js"></script>
 <script src="js/player.js"></script>

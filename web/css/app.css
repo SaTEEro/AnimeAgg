@@ -2212,6 +2212,144 @@ input[type="range"]::-moz-range-thumb {
     cursor: default;
 }
 
+/* ----------------------------- Окно изменений ----------------------------- */
+
+body.has-changelog {
+    overflow: hidden;
+}
+
+.changelog {
+    position: fixed;
+    inset: 0;
+    z-index: 200;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(4, 6, 10, 0.72);
+    backdrop-filter: blur(10px);
+}
+
+.changelog__box {
+    display: flex;
+    flex-direction: column;
+    width: min(720px, 100%);
+    max-height: min(82vh, 760px);
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+    background: linear-gradient(180deg, #151a24, #0f131b);
+    box-shadow: 0 40px 100px -40px rgba(0, 0, 0, 0.9);
+}
+
+.changelog__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 22px 24px 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.changelog__kicker {
+    color: var(--accent-2);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.changelog__title {
+    margin: 4px 0 0;
+    font-size: 22px;
+    line-height: 1.25;
+}
+
+.changelog__close {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    color: var(--text-dim);
+    font-size: 22px;
+    line-height: 1;
+    background: rgba(255, 255, 255, 0.04);
+    transition: background 0.16s var(--ease), color 0.16s var(--ease);
+}
+
+.changelog__close:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.1);
+}
+
+.changelog__body {
+    overflow-y: auto;
+    padding: 18px 24px 8px;
+    color: var(--text-dim);
+    font-size: 14px;
+    line-height: 1.65;
+}
+
+.changelog__body h3 {
+    margin: 18px 0 8px;
+    color: var(--text);
+    font-size: 16px;
+}
+
+.changelog__body h3:first-child {
+    margin-top: 0;
+}
+
+.changelog__body ul {
+    margin: 0 0 14px;
+    padding-left: 20px;
+}
+
+.changelog__body li {
+    margin: 0 0 7px;
+}
+
+.changelog__body p {
+    margin: 0 0 12px;
+}
+
+.changelog__body strong {
+    color: var(--text);
+}
+
+.changelog__body code {
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(139, 92, 246, 0.16);
+    color: #e9d5ff;
+    font-size: 0.92em;
+}
+
+.changelog__foot {
+    display: flex;
+    justify-content: flex-end;
+    padding: 14px 24px 20px;
+    border-top: 1px solid var(--border);
+}
+
+.changelog__foot .btn {
+    min-width: 96px;
+    justify-content: center;
+}
+
+@media (max-width: 620px) {
+    .changelog {
+        padding: 12px;
+    }
+
+    .changelog__head,
+    .changelog__body,
+    .changelog__foot {
+        padding-left: 16px;
+        padding-right: 16px;
+    }
+}
+
 /* ----------------------------- Тосты ----------------------------- */
 
 .toasts {

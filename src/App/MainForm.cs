@@ -570,6 +570,7 @@ namespace AnimeAgg.App
                         SendConfig();
                         SendWindowState();
                         NotifyUpdateErrorIfAny();
+                        _ = SendChangelogAsync();
                         _ = CheckUpdatesAsync(false);
                         _catalog.LoadSection(_catalog.DefaultSectionId, false);
                         break;
@@ -693,6 +694,32 @@ namespace AnimeAgg.App
                 { "defaultSectionId", _catalog.DefaultSectionId },
                 { "version", AppInfo.Version }
             });
+        }
+
+        private async Task SendChangelogAsync()
+        {
+            try
+            {
+                var body = await ReleaseUpdater
+                    .GetNotesAsync(AppInfo.Version, CancellationToken.None)
+                    .ConfigureAwait(true);
+
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    return;
+                }
+
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "changelog" },
+                    { "version", AppInfo.Version },
+                    { "body", body }
+                });
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[changelog] " + ex.Message);
+            }
         }
 
         private async Task CheckUpdatesAsync(bool manual)

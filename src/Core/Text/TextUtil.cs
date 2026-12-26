@@ -15,6 +15,39 @@ namespace AnimeAgg.Core.Text
         private static readonly Regex WhitespaceRegex = new Regex(@"\s+", RegexOptions.Compiled);
         private static readonly Regex TagRegex = new Regex(@"<[^>]+>", RegexOptions.Compiled);
         private static readonly Regex NumberRegex = new Regex(@"\d+", RegexOptions.Compiled);
+        private static readonly Regex EnglishOrdinalRegex = new Regex(
+            @"\b(?<n>\d+)(?:st|nd|rd|th)\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        // Приводим числительные к цифрам: «со второго уровня» и «со 2 уровня»
+        // должны попадать в один и тот же ключ склейки.
+        private static readonly Dictionary<string, string> NumberWords =
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                { "первый", "1" }, { "первого", "1" }, { "первая", "1" }, { "первое", "1" },
+                { "первой", "1" }, { "первом", "1" }, { "первые", "1" }, { "первых", "1" },
+                { "второй", "2" }, { "второго", "2" }, { "вторая", "2" }, { "второе", "2" },
+                { "втором", "2" }, { "вторые", "2" }, { "вторых", "2" },
+                { "третий", "3" }, { "третьего", "3" }, { "третья", "3" }, { "третье", "3" },
+                { "третьей", "3" }, { "третьем", "3" }, { "третьи", "3" }, { "третьих", "3" },
+                { "четвертый", "4" }, { "четвертого", "4" }, { "четвертая", "4" }, { "четвертое", "4" },
+                { "четвертой", "4" }, { "четвертом", "4" }, { "четвертые", "4" }, { "четвертых", "4" },
+                { "пятый", "5" }, { "пятого", "5" }, { "пятая", "5" }, { "пятое", "5" },
+                { "пятой", "5" }, { "пятом", "5" }, { "пятые", "5" }, { "пятых", "5" },
+                { "шестой", "6" }, { "шестого", "6" }, { "шестая", "6" }, { "шестое", "6" },
+                { "шестом", "6" }, { "шестые", "6" }, { "шестых", "6" },
+                { "седьмой", "7" }, { "седьмого", "7" }, { "седьмая", "7" }, { "седьмое", "7" },
+                { "седьмом", "7" }, { "седьмые", "7" }, { "седьмых", "7" },
+                { "восьмой", "8" }, { "восьмого", "8" }, { "восьмая", "8" }, { "восьмое", "8" },
+                { "восьмом", "8" }, { "восьмые", "8" }, { "восьмых", "8" },
+                { "девятый", "9" }, { "девятого", "9" }, { "девятая", "9" }, { "девятое", "9" },
+                { "девятой", "9" }, { "девятом", "9" }, { "девятые", "9" }, { "девятых", "9" },
+                { "десятый", "10" }, { "десятого", "10" }, { "десятая", "10" }, { "десятое", "10" },
+                { "десятой", "10" }, { "десятом", "10" }, { "десятые", "10" }, { "десятых", "10" },
+                { "два", "2" }, { "две", "2" }, { "три", "3" }, { "четыре", "4" },
+                { "пять", "5" }, { "шесть", "6" }, { "семь", "7" }, { "восемь", "8" },
+                { "девять", "9" }, { "десять", "10" }
+            };
 
         /// <summary>Порог схожести названий, при котором считается дубль.</summary>
         public const double DuplicateThreshold = 0.8;
@@ -67,7 +100,18 @@ namespace AnimeAgg.Core.Text
                 }
             }
 
-            return WhitespaceRegex.Replace(sb.ToString(), " ").Trim();
+            var normalized = WhitespaceRegex.Replace(sb.ToString(), " ").Trim();
+            var words = normalized.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < words.Length; i++)
+            {
+                if (NumberWords.TryGetValue(words[i], out var number))
+                {
+                    words[i] = number;
+                }
+            }
+
+            normalized = string.Join(" ", words);
+            return EnglishOrdinalRegex.Replace(normalized, "${n}");
         }
 
         /// <summary>

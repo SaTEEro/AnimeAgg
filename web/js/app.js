@@ -12,6 +12,8 @@
     const ICON_TAB_FILTERS = '<svg class="tab__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10v2H4V6Zm12 0h4v2h-4V6ZM4 11h4v2H4v-2Zm6 0h10v2H10v-2ZM4 16h12v2H4v-2Zm14 0h2v2h-2v-2Z"/></svg>';
     const ICON_HOME = '<svg class="wtab__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 10.5V21h6.5v-6h5v6H21V10.5L12 3Z"/></svg>';
     const BOOKMARK_SECTION = '__bookmarks';
+    const STORAGE_TABS = 'animeagg.tabs.v1';
+    const STORAGE_CHANGELOG = 'animeagg.changelog.seen';
     const ICON_MAXIMIZE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6V6Zm2 2v8h8V8H8Z"/></svg>';
     const ICON_RESTORE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h10v10h-2V6H8V4Zm-2 6h8v10H6V10Z"/></svg>';
 
@@ -71,6 +73,7 @@
     let playerRequest = null;
     let coverTimer = 0;
     let searchTimer = 0;
+    let tabsStorageReady = false;
     let currentFiltered = [];
     let virtualRaf = 0;
 
@@ -1530,11 +1533,11 @@
         return found;
     }
 
-    // Плашка «Новинка» живёт 2 дня с момента выхода новой серии.
-    const NEW_BADGE_TTL = 2 * 24 * 60 * 60 * 1000;
+    // Плашка «Новинка» живёт 1 день с момента выхода новой серии.
+    const NEW_BADGE_TTL = 24 * 60 * 60 * 1000;
 
     /// Отслеживает последнее известное число серий по каждому тайтлу.
-    /// Плашка появляется, когда серий стало больше, и снимается через 2 дня
+    /// Плашка появляется, когда серий стало больше, и снимается через 1 день
     /// или когда последняя серия просмотрена (для закладок).
     const NewBadges = (function () {
         const KEY = 'animeagg.episodes.v1';
@@ -1564,42 +1567,68 @@
             return max;
         }
 
+        let dirty = false;
+
+        function process(item, now) {
+            if (!item || !item.id) {
+                return null;
+            }
+
+            const episode = episodeOf(item);
+            if (episode <= 0) {
+                item._newAt = 0;
+                return null;
+            }
+
+            const known = map[item.id];
+            if (!known) {
+                map[item.id] = { ep: episode, at: 0 };
+                dirty = true;
+            } else if (episode > known.ep) {
+                // Вышла новая серия — запоминаем момент появления.
+                map[item.id] = { ep: episode, at: now };
+                dirty = true;
+            }
+
+            const entry = map[item.id];
+            let at = 0;
+
+            if (entry && entry.at && now - entry.at < NEW_BADGE_TTL) {
+                // Просмотрел последнюю серию — плашку снимаем.
+                const bookmark = Bookmarks.get(item.id);
+                if (!bookmark || (Number(bookmark.watched) || 0) < entry.ep) {
+                    at = entry.at;
+                }
+            }
+
+            item._newAt = at;
+            return at ? { at: at } : null;
+        }
+
         return {
             /// Возвращает { at } для «Новинки» или null, если плашки нет.
             observe(item) {
-                if (!item || !item.id) {
-                    return null;
+                dirty = false;
+                const badge = process(item, Date.now());
+                if (dirty) {
+                    save();
+                    dirty = false;
                 }
 
-                const episode = episodeOf(item);
-                if (episode <= 0) {
-                    return null;
-                }
+                return badge;
+            },
 
+            /// Пакетная проверка страницы: одна запись в localStorage вместо
+            /// отдельного сохранения на каждую карточку.
+            annotate(items) {
                 const now = Date.now();
-                const known = map[item.id];
+                dirty = false;
+                (items || []).forEach((item) => process(item, now));
 
-                if (!known) {
-                    map[item.id] = { ep: episode, at: 0 };
+                if (dirty) {
                     save();
-                } else if (episode > known.ep) {
-                    // Вышла новая серия — запоминаем момент появления.
-                    map[item.id] = { ep: episode, at: now };
-                    save();
+                    dirty = false;
                 }
-
-                const entry = map[item.id];
-                if (!entry || !entry.at || now - entry.at >= NEW_BADGE_TTL) {
-                    return null;
-                }
-
-                // Просмотрел последнюю серию — плашку снимаем.
-                const bookmark = Bookmarks.get(item.id);
-                if (bookmark && (Number(bookmark.watched) || 0) >= entry.ep) {
-                    return null;
-                }
-
-                return { at: entry.at };
             }
         };
     })();
@@ -1631,6 +1660,7 @@
                     ? current.sources
                     : (entry.sources || []),
                 isNew: !!badge,
+                _newAt: badge ? badge.at : 0,
                 sortAt: entry.sortAt || 0,
                 addedAt: entry.addedAt || 0
             };
@@ -1693,6 +1723,101 @@
     }
 
     /* ------------------------- Тосты ------------------------- */
+
+    function changelogMarkup(markdown) {
+        const inline = (text) => escapeHtml(text)
+            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+            .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+        let html = '';
+        let inList = false;
+        let skipSection = false;
+        const closeList = () => {
+            if (inList) {
+                html += '</ul>';
+                inList = false;
+            }
+        };
+
+        String(markdown || '').replace(/\r/g, '').split('\n').forEach((raw) => {
+            const line = raw.trim();
+            if (!line) {
+                closeList();
+                return;
+            }
+
+            if (line.indexOf('## ') === 0 || line.indexOf('# ') === 0) {
+                closeList();
+                const heading = line.replace(/^#+\s*/, '').trim();
+                skipSection = /^сборка$/i.test(heading);
+                if (!skipSection) {
+                    html += '<h3>' + inline(heading) + '</h3>';
+                }
+
+                return;
+            }
+
+            if (skipSection) {
+                return;
+            }
+
+            if (/^[-*]\s+/.test(line)) {
+                if (!inList) {
+                    html += '<ul>';
+                    inList = true;
+                }
+
+                html += '<li>' + inline(line.replace(/^[-*]\s+/, '')) + '</li>';
+                return;
+            }
+
+            closeList();
+            html += '<p>' + inline(line) + '</p>';
+        });
+
+        closeList();
+        return html;
+    }
+
+    function closeChangelog() {
+        if (!el.changelogModal) {
+            return;
+        }
+
+        el.changelogModal.hidden = true;
+        document.body.classList.remove('has-changelog');
+        if (el.changelogModal.dataset.version) {
+            try {
+                localStorage.setItem(STORAGE_CHANGELOG, el.changelogModal.dataset.version);
+            } catch (error) {
+                /* noop */
+            }
+        }
+    }
+
+    function showChangelog(message) {
+        if (!message || !message.version || !message.body || !el.changelogModal) {
+            return;
+        }
+
+        let seen = '';
+        try {
+            seen = localStorage.getItem(STORAGE_CHANGELOG) || '';
+        } catch (error) {
+            seen = '';
+        }
+
+        if (seen === String(message.version)) {
+            return;
+        }
+
+        el.changelogModal.dataset.version = String(message.version);
+        el.changelogTitle.textContent = 'Что нового в v' + message.version;
+        el.changelogBody.innerHTML = changelogMarkup(message.body);
+        el.changelogModal.hidden = false;
+        document.body.classList.add('has-changelog');
+        el.changelogOk.focus();
+    }
 
     function toast(kind, message) {
         if (!message || !el.toasts) {
@@ -2182,27 +2307,32 @@
             normalize(source.episode).indexOf(query) >= 0);
     }
 
+    function newFirst(items) {
+        return items.slice().sort((a, b) =>
+            (Number(b._newAt) || 0) - (Number(a._newAt) || 0));
+    }
+
     function getFiltered() {
         const sourceOk = (item) => state.activeSource === 'all' ||
             item.sources.some((source) => source.sourceId === state.activeSource);
 
         if (filtersActive() && state.mode === 'catalog') {
-            return state.filters.results.filter(sourceOk);
+            return newFirst(state.filters.results.filter(sourceOk));
         }
 
         const accept = (item) => sourceOk(item) && matchesFilters(item);
 
         if (state.mode === 'search') {
-            return state.search.items
+            return newFirst(state.search.items)
                 .slice(0, Math.max(60, state.search.visible))
                 .filter(accept)
                 .filter(itemSectionFit);
         }
 
         if (state.mode === 'bookmarks') {
-            return bookmarkItems()
+            return newFirst(bookmarkItems()
                 .filter(accept)
-                .filter((item) => matchesItemQuery(item, state.query));
+                .filter((item) => matchesItemQuery(item, state.query)));
         }
 
         const section = sec();
@@ -2210,7 +2340,7 @@
             return [];
         }
 
-        return section.items.filter((item) => accept(item) && matchesItemQuery(item, state.query));
+        return newFirst(section.items.filter((item) => accept(item) && matchesItemQuery(item, state.query)));
     }
 
     function createCard(item) {
@@ -2784,6 +2914,7 @@
             }
         });
 
+        NewBadges.annotate(items);
         renderGrid();
         renderTabs();
         updateMeta();
@@ -2895,6 +3026,101 @@
         showCatalog();
     }
 
+    function cloneTabValue(value) {
+        try {
+            return JSON.parse(JSON.stringify(value));
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function saveTabs() {
+        if (!tabsStorageReady) {
+            return;
+        }
+
+        try {
+            const tabs = state.tabs
+                .filter((tab) => tab.kind === 'title' && tab.request && tab.request.detailUrl)
+                .slice(0, 30)
+                .map((tab) => ({
+                    id: tab.id,
+                    sourceId: tab.request.sourceId || '',
+                    detailUrl: tab.request.detailUrl || '',
+                    title: tab.title || '',
+                    item: cloneTabValue(tab.request.item),
+                    sources: cloneTabValue(tab.request.sources || (tab.request.item && tab.request.item.sources) || [])
+                }));
+
+            localStorage.setItem(STORAGE_TABS, JSON.stringify({
+                activeId: state.activeTabId,
+                tabSeq: state.tabSeq,
+                tabs: tabs
+            }));
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    function restoreTabs() {
+        const home = { id: 'home', kind: 'home', title: 'Каталог' };
+        const restored = [home];
+        let stored = null;
+
+        try {
+            stored = JSON.parse(localStorage.getItem(STORAGE_TABS) || 'null');
+        } catch (error) {
+            stored = null;
+        }
+
+        let tabSeq = stored && Number(stored.tabSeq) ? Number(stored.tabSeq) : 0;
+        const entries = stored && Array.isArray(stored.tabs) ? stored.tabs.slice(0, 30) : [];
+
+        entries.forEach((entry) => {
+            if (!entry || !entry.detailUrl || !entry.sourceId) {
+                return;
+            }
+
+            let id = entry.id;
+            if (!id || id === 'home' || restored.some((tab) => tab.id === id)) {
+                tabSeq += 1;
+                id = 'tab' + tabSeq;
+            }
+
+            const sources = Array.isArray(entry.sources)
+                ? entry.sources
+                : ((entry.item && entry.item.sources) || []);
+            let item = entry.item || null;
+            if (!item && sources.length > 0) {
+                item = {
+                    id: 'restored:' + entry.detailUrl,
+                    title: entry.title || entry.detailUrl,
+                    sources: sources
+                };
+            }
+
+            restored.push({
+                id: id,
+                kind: 'title',
+                title: entry.title || (item && item.title) || 'Плеер',
+                request: {
+                    item: item,
+                    sourceId: entry.sourceId,
+                    detailUrl: entry.detailUrl,
+                    sources: sources
+                }
+            });
+        });
+
+        state.tabs = restored;
+        state.tabSeq = Math.max(tabSeq, restored.length);
+        state.activeTabId = stored && restored.some((tab) => tab.id === stored.activeId)
+            ? stored.activeId
+            : 'home';
+        tabsStorageReady = true;
+        return state.activeTabId;
+    }
+
     function showPlayer(sourceId, url) {
         const item = findItem(url);
         let tab = state.tabs.find((entry) => entry.kind === 'title' && (
@@ -2965,6 +3191,7 @@
         state.activeTabId = id;
         renderWindowTabs();
         renderTabs();
+        saveTabs();
 
         if (tab.kind === 'home') {
             showHomeView();
@@ -3044,6 +3271,7 @@
             activateTab(next.id);
         } else {
             renderWindowTabs();
+            saveTabs();
         }
     }
 
@@ -3297,6 +3525,8 @@
 
             state.search.items.push(item);
         });
+
+        NewBadges.annotate(state.search.items);
     }
 
     function runSearch(query) {
@@ -3726,11 +3956,22 @@
             }
 
             renderSourceSelect();
+            const restoredActive = restoreTabs();
+            renderWindowTabs();
             renderTabs();
+            const hasWatchRoute = location.hash.indexOf('#/watch') === 0;
             applyRoute();
+
+            if (!hasWatchRoute && restoredActive && restoredActive !== 'home') {
+                const tab = state.tabs.find((entry) => entry.id === restoredActive);
+                if (tab && tab.kind === 'title') {
+                    activateTab(tab.id);
+                }
+            }
         });
 
         Bridge.on('update.info', (message) => applyUpdateInfo(message));
+        Bridge.on('changelog', (message) => showChangelog(message));
 
         Bridge.on('catalog.start', (message) => {
             if (message.sectionId !== state.activeSectionId) {
@@ -3981,6 +4222,33 @@
 
     function boot() {
         el.toasts = document.getElementById('toasts');
+        el.changelogModal = document.getElementById('changelogModal');
+        el.changelogTitle = document.getElementById('changelogTitle');
+        el.changelogBody = document.getElementById('changelogBody');
+        el.changelogOk = document.getElementById('changelogOk');
+        el.changelogClose = document.getElementById('changelogClose');
+
+        if (el.changelogOk) {
+            el.changelogOk.addEventListener('click', closeChangelog);
+        }
+
+        if (el.changelogClose) {
+            el.changelogClose.addEventListener('click', closeChangelog);
+        }
+
+        if (el.changelogModal) {
+            el.changelogModal.addEventListener('click', (event) => {
+                if (event.target === el.changelogModal) {
+                    closeChangelog();
+                }
+            });
+        }
+
+        document.addEventListener('keydown', (event) => {
+            if (el.changelogModal && !el.changelogModal.hidden && event.key === 'Escape') {
+                closeChangelog();
+            }
+        });
         el.grid = document.getElementById('grid');
         el.empty = document.getElementById('empty');
         el.emptyText = document.getElementById('emptyText');
@@ -4044,6 +4312,9 @@
         bindBridge();
         renderSkeletons();
         renderWindowTabs();
+
+        window.addEventListener('beforeunload', saveTabs);
+        window.addEventListener('pagehide', saveTabs);
 
         // Метаданные Shikimori подъехали — обновляем плитки.
         Shiki.onChange(() => {
