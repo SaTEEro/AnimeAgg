@@ -46,6 +46,17 @@
     let cacheId = '';
     let lastRemoteUrl = '';
     let playingLocal = false;
+    let prefetchWaiter = null;
+    let previewVideo = null;
+    let previewHls = null;
+    let previewSource = '';
+    let previewReady = false;
+    let previewSeeking = false;
+    let previewRequest = 0;
+    let previewVisible = false;
+    let previewHoverTime = 0;
+    let cacheLookup = null;
+    let cacheLookupRequest = 0;
 
     function getPreferredVoice() {
         try {
@@ -80,6 +91,266 @@
     function setRangeFill(input, ratio) {
         const percent = Math.max(0, Math.min(1, ratio || 0)) * 100;
         input.style.setProperty('--fill', percent + '%');
+    }
+
+    /* ------------------------- Превью кадра ------------------------- */
+
+    function ensurePreviewVideo() {
+        if (previewVideo) {
+            return previewVideo;
+        }
+
+        previewVideo = document.createElement('video');
+        previewVideo.muted = true;
+        previewVideo.playsInline = true;
+        previewVideo.preload = 'auto';
+        previewVideo.setAttribute('aria-hidden', 'true');
+        previewVideo.style.cssText =
+            'position:fixed;left:-10000px;top:-10000px;width:2px;height:2px;opacity:0;pointer-events:none;';
+        previewVideo.addEventListener('loadeddata', onPreviewLoaded);
+        previewVideo.addEventListener('seeked', onPreviewSeeked);
+        document.body.appendChild(previewVideo);
+        return previewVideo;
+    }
+
+    function destroyPreviewHls() {
+        if (previewHls) {
+            try {
+                previewHls.destroy();
+            } catch (error) {
+                /* noop */
+            }
+
+            previewHls = null;
+        }
+    }
+
+    // Отдельный скрытый видеоплеер отдаёт кадры для превью и не мешает основному.
+    function setPreviewSource(url) {
+        if (!url) {
+            destroyPreview();
+            return;
+        }
+
+        if (url === previewSource) {
+            return;
+        }
+
+        previewSource = url;
+        previewReady = false;
+        previewSeeking = false;
+        previewRequest += 1;
+        const request = previewRequest;
+        destroyPreviewHls();
+
+        const video = ensurePreviewVideo();
+        if (el && el.seekPreviewCanvas) {
+            el.seekPreviewCanvas.classList.remove('is-ready');
+        }
+
+        if (/\.m3u8($|\?)/i.test(url)) {
+            if (!window.Hls || !window.Hls.isSupported()) {
+                return;
+            }
+
+            try {
+                video.removeAttribute('src');
+                video.load();
+            } catch (error) {
+                /* noop */
+            }
+
+            const instance = new window.Hls({
+                enableWorker: true,
+                lowLatencyMode: false,
+                maxBufferLength: 8,
+                maxMaxBufferLength: 12
+            });
+
+            previewHls = instance;
+            instance.on(window.Hls.Events.MANIFEST_PARSED, () => {
+                if (request !== previewRequest) {
+                    return;
+                }
+
+                // Для превью хватает самого лёгкого качества.
+                var levels = instance.levels || [];
+                if (levels.length > 1) {
+                    var lightest = 0;
+                    for (var i = 1; i < levels.length; i++) {
+                        if ((levels[i].height || 0) < (levels[lightest].height || 0)) {
+                            lightest = i;
+                        }
+                    }
+                    instance.currentLevel = lightest;
+                }
+            });
+            instance.on(window.Hls.Events.ERROR, (event, data) => {
+                if (request === previewRequest && data && data.fatal) {
+                    previewReady = false;
+                }
+            });
+            instance.loadSource(url);
+            instance.attachMedia(video);
+            return;
+        }
+
+        video.src = url;
+        video.load();
+    }
+
+    function destroyPreview() {
+        previewRequest += 1;
+        previewSource = '';
+        previewReady = false;
+        previewSeeking = false;
+        previewVisible = false;
+        destroyPreviewHls();
+
+        if (previewVideo) {
+            try {
+                previewVideo.pause();
+                previewVideo.removeAttribute('src');
+                previewVideo.load();
+            } catch (error) {
+                /* noop */
+            }
+        }
+
+        if (el && el.seekPreview) {
+            el.seekPreview.hidden = true;
+        }
+    }
+
+    function onPreviewLoaded() {
+        previewReady = true;
+        if (el && el.seekPreviewCanvas) {
+            el.seekPreviewCanvas.classList.add('is-ready');
+        }
+
+        if (previewVisible) {
+            seekPreview(previewHoverTime);
+        }
+    }
+
+    function onPreviewSeeked() {
+        previewSeeking = false;
+        drawPreviewFrame();
+
+        // Пока шёл seek, курсор мог уехать дальше — догоняем новую позицию.
+        if (previewVisible && previewVideo &&
+            Math.abs(previewVideo.currentTime - previewHoverTime) > 0.3) {
+            seekPreview(previewHoverTime);
+        }
+    }
+
+    function seekPreview(time) {
+        if (!previewVideo || !previewVisible) {
+            return;
+        }
+
+        if (!previewReady && previewVideo.readyState < 2) {
+            return;
+        }
+
+        if (!Number.isFinite(time) || time < 0) {
+            return;
+        }
+
+        if (previewSeeking) {
+            return;
+        }
+
+        if (Math.abs(previewVideo.currentTime - time) <= 0.2 && previewVideo.readyState >= 2) {
+            drawPreviewFrame();
+            return;
+        }
+
+        previewSeeking = true;
+        try {
+            previewVideo.currentTime = time;
+        } catch (error) {
+            previewSeeking = false;
+        }
+    }
+
+    function drawPreviewFrame() {
+        if (!el || !el.seekPreviewCanvas || !previewVideo || previewVideo.readyState < 2) {
+            return;
+        }
+
+        const canvas = el.seekPreviewCanvas;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+            return;
+        }
+
+        const cw = canvas.width;
+        const ch = canvas.height;
+        const vw = previewVideo.videoWidth;
+        const vh = previewVideo.videoHeight;
+
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, cw, ch);
+
+        if (!vw || !vh) {
+            return;
+        }
+
+        const scale = Math.min(cw / vw, ch / vh);
+        const w = vw * scale;
+        const h = vh * scale;
+
+        try {
+            ctx.drawImage(previewVideo, (cw - w) / 2, (ch - h) / 2, w, h);
+            canvas.classList.add('is-ready');
+        } catch (error) {
+            /* кадр ещё не готов */
+        }
+    }
+
+    function updateSeekPreview(event) {
+        if (!el || !el.seekPreview || !el.video) {
+            return;
+        }
+
+        if (document.body.classList.contains('is-embed') ||
+            document.body.classList.contains('is-announcement')) {
+            hideSeekPreview();
+            return;
+        }
+
+        const duration = el.video.duration;
+        if (!Number.isFinite(duration) || duration <= 0) {
+            return;
+        }
+
+        const rect = el.seek.getBoundingClientRect();
+        if (rect.width <= 0) {
+            return;
+        }
+
+        const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+        const time = ratio * duration;
+        previewHoverTime = time;
+        previewVisible = true;
+
+        const host = el.seekPreview.parentElement.getBoundingClientRect();
+        const width = el.seekPreview.offsetWidth || 170;
+        const half = width / 2;
+        const x = Math.min(Math.max(event.clientX - host.left, half), Math.max(half, host.width - half));
+
+        el.seekPreview.style.left = x + 'px';
+        el.seekPreview.hidden = false;
+        el.seekPreviewTime.textContent = formatTime(time);
+        seekPreview(time);
+    }
+
+    function hideSeekPreview() {
+        previewVisible = false;
+        if (el && el.seekPreview) {
+            el.seekPreview.hidden = true;
+        }
     }
 
     function clearSelect(select) {
@@ -510,10 +781,6 @@
             return;
         }
 
-        if (cacheId) {
-            Bridge.send('media.drop', { id: cacheId });
-        }
-
         cacheId = '';
         updateCacheBadge(null);
         pendingResume = resolveResume();
@@ -569,20 +836,118 @@
         }
     }
 
-    function startPrefetch(quality) {
-        if (!quality || !quality.url || !info) {
-            return;
-        }
-
+    // Идентификатор кэша для конкретного качества. Должен совпадать
+    // с тем, что использует загрузчик, иначе локальная копия не найдётся.
+    function cacheIdFor(quality) {
         var isHls = /\.m3u8($|\?)/i.test(quality.url);
         var level = isHls ? Math.max(0, Number(quality.level) || 0) : -1;
 
-        cacheId = [info.siteUrl, currentVkId || '', currentSeason, currentEpisode, quality.height, level].join('|');
+        return {
+            id: [info.siteUrl, currentVkId || '', currentSeason, currentEpisode, quality.height, level].join('|'),
+            level: level
+        };
+    }
+
+    // Запускает дозакачку серии. Если нужен «офлайн-первый» старт,
+    // возвращает промис: готовый локальный URL или '' по таймауту.
+    function startPrefetch(quality, waitForLocal) {
+        if (!quality || !quality.url || !info) {
+            return Promise.resolve('');
+        }
+
+        var key = cacheIdFor(quality);
+        cacheId = key.id;
         lastRemoteUrl = quality.url;
 
         updateCacheBadge(0, 0, false);
-        Bridge.send('media.prefetch', { id: cacheId, url: quality.url, level: level });
+
+        if (!waitForLocal) {
+            Bridge.send('media.prefetch', { id: key.id, url: quality.url, level: key.level });
+            return Promise.resolve('');
+        }
+
+        var id = key.id;
+        return new Promise(function (resolve) {
+            prefetchWaiter = { id: id, resolve: resolve };
+            Bridge.send('media.prefetch', { id: id, url: quality.url, level: key.level });
+            setTimeout(function () {
+                if (prefetchWaiter && prefetchWaiter.id === id) {
+                    prefetchWaiter = null;
+                    resolve('');
+                }
+            }, 700);
+        });
     }
+
+    // Плеер получает управление, даже если локальная серия уже готова.
+    function takePrefetchLocal(id) {
+        if (prefetchWaiter && prefetchWaiter.id === id) {
+            var waiter = prefetchWaiter;
+            prefetchWaiter = null;
+            return waiter.resolve;
+        }
+
+        return null;
+    }
+
+    // Ищет в кэше любую готовую озвучку/качество этой серии.
+    // Ответ приходит быстро, без запуска загрузки.
+    function lookupCache(candidates) {
+        if (!candidates.length) {
+            return Promise.resolve([]);
+        }
+
+        cacheLookupRequest += 1;
+        var request = cacheLookupRequest;
+
+        return new Promise(function (resolve) {
+            cacheLookup = { request: request, candidates: candidates, resolve: resolve };
+            Bridge.send('media.lookup', {
+                request: request,
+                items: candidates.map(function (entry) {
+                    return { id: entry.id, level: entry.level };
+                })
+            });
+            setTimeout(function () {
+                if (cacheLookup && cacheLookup.request === request) {
+                    cacheLookup = null;
+                    resolve([]);
+                }
+            }, 800);
+        });
+    }
+
+    function applyCacheLookup(message) {
+        if (!cacheLookup || message.request !== cacheLookup.request) {
+            return;
+        }
+
+        var waiter = cacheLookup;
+        cacheLookup = null;
+
+        var urls = {};
+        (message.items || []).forEach(function (entry) {
+            if (entry && entry.id && entry.url) {
+                urls[entry.id] = entry.url;
+            }
+        });
+
+        var found = waiter.candidates.filter(function (entry) {
+            return !!urls[entry.id];
+        }).map(function (entry) {
+            entry.url = urls[entry.id];
+            return entry;
+        });
+
+        waiter.resolve(found);
+    }
+
+    function selectQualityOption(height) {
+        if (el && el.qualitySelect) {
+            el.qualitySelect.value = String(height);
+        }
+    }
+
 
     function requestSources(vkId, autoplay) {
         pendingTime = autoplay ? 0 : el.video.currentTime;
@@ -673,6 +1038,7 @@
         playingLocal = false;
 
         const isHls = /\.m3u8($|\?)/i.test(url);
+        setPreviewSource(url);
 
         if (isHls) {
             if (!window.Hls || !window.Hls.isSupported()) {
@@ -870,6 +1236,12 @@
             setRangeFill(el.seek, Number(el.seek.value) / 1000);
         });
 
+        el.seek.addEventListener('pointerenter', updateSeekPreview);
+        el.seek.addEventListener('pointermove', updateSeekPreview);
+        el.seek.addEventListener('pointerdown', updateSeekPreview);
+        el.seek.addEventListener('pointerleave', hideSeekPreview);
+        el.seek.addEventListener('blur', hideSeekPreview);
+
         el.volume.addEventListener('input', () => {
             el.video.muted = Number(el.volume.value) === 0;
             el.video.volume = Number(el.volume.value);
@@ -975,10 +1347,6 @@
                 updateCacheBadge(null);
 
                 requestSources(voice.vkId, false);
-
-                if (previousId) {
-                    Bridge.send('media.drop', { id: previousId });
-                }
             }
         });
 
@@ -994,25 +1362,15 @@
                 failedQualities.delete(height);
             }
 
-            const previousId = cacheId;
             cacheId = '';
             updateCacheBadge(null);
 
-            if (hls && Number(quality.level) >= 0 && !playingLocal) {
-                hls.currentLevel = Number(quality.level);
-                if (previousId) {
-                    Bridge.send('media.drop', { id: previousId });
-                }
-
+            if (hls && Number(quality.level) >= 0 && !playingLocal) {                hls.currentLevel = Number(quality.level);
                 startPrefetch(quality);
                 return;
             }
 
             playUrl(quality.url, true);
-            if (previousId) {
-                Bridge.send('media.drop', { id: previousId });
-            }
-
             startPrefetch(quality);
         });
 
@@ -1064,6 +1422,15 @@
         el.video.addEventListener('ended', () => {
             markEpisodeWatched();
             saveProgress(true);
+
+            // Серия просмотрена — освобождаем место в кэше.
+            if (cacheId) {
+                Bridge.send('media.drop', { id: cacheId });
+            }
+
+            cacheId = '';
+            updateCacheBadge(null);
+
             const position = episodePosition();
             if (position.index >= 0 && position.index < position.total - 1) {
                 goToEpisode(position.index + 1);
@@ -1441,6 +1808,9 @@
                 switchSourceBtn: document.getElementById('switchSourceBtn'),
                 controls: document.getElementById('controls'),
                 seek: document.getElementById('seek'),
+                seekPreview: document.getElementById('seekPreview'),
+                seekPreviewCanvas: document.getElementById('seekPreviewCanvas'),
+                seekPreviewTime: document.getElementById('seekPreviewTime'),
                 playBtn: document.getElementById('playBtn'),
                 prevBtn: document.getElementById('prevBtn'),
                 nextBtn: document.getElementById('nextBtn'),
@@ -1601,6 +1971,7 @@
             }
 
             info = message;
+            destroyPreview();
             rememberResumeSource();
             el.title.textContent = info.title || 'Без названия';
             updateBookmarkUi();
@@ -1756,9 +2127,42 @@
 
             const selected = applyQualities();
             currentQuality = selected;
-            playUrl(selected.url, pendingTime > 0);
-            startPrefetch(selected);
-            showControls();
+
+            const candidates = qualities.map((quality) => {
+                const key = cacheIdFor(quality);
+                return { id: key.id, level: key.level, height: Number(quality.height), quality: quality };
+            });
+
+            // Сначала ищем готовую копию любой озвучки/качества: если
+            // серия уже скачана, плеер стартует с диска без интернета.
+            lookupCache(candidates).then((found) => {
+                if (!el || el.playerView.hidden || currentQuality !== selected) {
+                    return;
+                }
+
+                if (found.length > 0) {
+                    const best = found.reduce((top, entry) =>
+                        entry.height > top.height ? entry : top, found[0]);
+
+                    currentQuality = best.quality;
+                    cacheId = best.id;
+                    lastRemoteUrl = best.quality.url;
+                    selectQualityOption(best.height);
+                    updateCacheBadge(100, 0, true);
+                    playUrl(best.url, pendingTime > 0);
+                    showControls();
+                    return;
+                }
+
+                startPrefetch(selected, true).then((localUrl) => {
+                    if (!el || el.playerView.hidden || currentQuality !== selected) {
+                        return;
+                    }
+
+                    playUrl(localUrl || selected.url, pendingTime > 0);
+                    showControls();
+                });
+            });
         },
 
         handleError(message) {
@@ -1769,6 +2173,10 @@
             const text = message.message || 'Ошибка загрузки плеера.';
             showError(text);
             notifyFailure(text);
+        },
+
+        handleMediaLookup(message) {
+            applyCacheLookup(message);
         },
 
         handleMediaProgress(message) {
@@ -1783,6 +2191,17 @@
             updateCacheBadge(Math.min(99, percent), message.total, false, message.downloaded);
         },
 
+        handleMediaAbsent(message) {
+            if (!cacheId || message.id !== cacheId) {
+                return;
+            }
+
+            const resolveLocal = takePrefetchLocal(message.id);
+            if (resolveLocal) {
+                resolveLocal('');
+            }
+        },
+
         handleMediaReady(message) {
             if (!el || !cacheId || message.id !== cacheId || !message.url) {
                 return;
@@ -1790,9 +2209,20 @@
 
             updateCacheBadge(100, 0, true);
 
+            // Если старт плеера ещё ждёт локальную копию — отдаём её туда,
+            // чтобы сразу начать с диска, а не переключаться на ходу.
+            const resolveLocal = takePrefetchLocal(message.id);
+            if (resolveLocal) {
+                resolveLocal(message.url);
+                return;
+            }
+
             if (el.video.src && el.video.src.indexOf('media.animeagg.local') >= 0) {
                 return;
             }
+
+            // Переключились на локальную копию — превью тоже берём с диска.
+            setPreviewSource(message.url);
 
             const wasPlaying = !el.video.paused;
             const time = el.video.currentTime;
@@ -1871,6 +2301,7 @@
             }
 
             destroyHls();
+            destroyPreview();
             playingLocal = false;
             cacheId = '';
             updateCacheBadge(null);

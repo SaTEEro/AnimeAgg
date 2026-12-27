@@ -262,6 +262,14 @@
                         later(() => dispatch({ type: 'media.error', id: message.id, message: 'demo' }), 200);
                         break;
 
+                    case 'media.lookup':
+                        later(() => dispatch({
+                            type: 'media.lookup.result',
+                            request: message.request,
+                            items: []
+                        }), 30);
+                        break;
+
                     case 'player.open': {
                         const item = items.find((entry) => entry.sources.some((source) => source.url === message.detailUrl)) || items[0];
                         const isEmbed = message.sourceId === 'dreamerscast';

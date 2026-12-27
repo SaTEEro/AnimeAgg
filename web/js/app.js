@@ -4153,6 +4153,8 @@
         Bridge.on('player.error', (message) => PlayerView.handleError(message));
         Bridge.on('media.progress', (message) => PlayerView.handleMediaProgress(message));
         Bridge.on('media.ready', (message) => PlayerView.handleMediaReady(message));
+        Bridge.on('media.absent', (message) => PlayerView.handleMediaAbsent(message));
+        Bridge.on('media.lookup.result', (message) => PlayerView.handleMediaLookup(message));
         Bridge.on('media.error', (message) => PlayerView.handleMediaError(message));
 
         Bridge.on('window.state', (message) => {

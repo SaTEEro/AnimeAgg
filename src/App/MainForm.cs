@@ -114,6 +114,15 @@ namespace AnimeAgg.App
                 });
             };
 
+            _media.Absent += (id) =>
+            {
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "media.absent" },
+                    { "id", id }
+                });
+            };
+
             SuspendLayout();
             AutoScaleMode = AutoScaleMode.Dpi;
             Text = "AnimeAgg";
@@ -154,7 +163,7 @@ namespace AnimeAgg.App
             FormClosed += (s, e) =>
             {
                 _catalog.Cancel();
-                _media.ClearAll(true);
+                _media.CancelAll(true);
                 if (_playerCts != null)
                 {
                     _playerCts.Cancel();
@@ -635,6 +644,34 @@ namespace AnimeAgg.App
                             JsonUtil.GetString(message, "url"),
                             JsonUtil.GetInt(message, "level"));
                         break;
+
+                    case "media.lookup":
+                    {
+                        var request = JsonUtil.GetInt(message, "request");
+                        var ready = new List<Dictionary<string, object>>();
+
+                        foreach (var item in JsonUtil.GetList(message, "items"))
+                        {
+                            var id = JsonUtil.GetString(item, "id");
+                            var level = JsonUtil.GetInt(item, "level");
+                            if (_media.TryGet(id, level, out var relative))
+                            {
+                                ready.Add(new Dictionary<string, object>
+                                {
+                                    { "id", id },
+                                    { "url", "https://media.animeagg.local/" + relative.Replace('\\', '/') }
+                                });
+                            }
+                        }
+
+                        Send(new Dictionary<string, object>
+                        {
+                            { "type", "media.lookup.result" },
+                            { "request", request },
+                            { "items", ready }
+                        });
+                        break;
+                    }
 
                     case "media.clear":
                         _media.ClearAll();

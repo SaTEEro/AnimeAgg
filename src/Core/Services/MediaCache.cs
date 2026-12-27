@@ -28,6 +28,10 @@ namespace AnimeAgg.Core.Services
         private readonly Dictionary<string, string> _ready =
             new Dictionary<string, string>(StringComparer.Ordinal);
 
+        // Готовые серии не удаляем при выходе и держим разумный лимит на диске.
+        private const long MaxCacheBytes = 10L * 1024 * 1024 * 1024;
+        private const int MaxCacheItems = 15;
+
         private static readonly string[] PlaylistExtensions = { ".m3u8" };
 
         public MediaCache()
@@ -38,8 +42,9 @@ namespace AnimeAgg.Core.Services
                 "media");
             System.IO.Directory.CreateDirectory(Directory);
 
-            // После аварийного закрытия могли остаться файлы — чистим при старте.
-            CleanupDirectory();
+            // После аварийного закрытия удаляем только недокачанные файлы,
+            // готовые серии оставляем для офлайн-просмотра.
+            CleanupIncomplete();
         }
 
         public string Directory { get; private set; }
@@ -47,6 +52,36 @@ namespace AnimeAgg.Core.Services
         public event Action<string, long, long> Progress;
         public event Action<string, string> Ready;
         public event Action<string, string> Failed;
+
+        /// <summary>Серии ещё нет в локальном кэше (стартует загрузка).</summary>
+        public event Action<string> Absent;
+
+        /// <summary>
+        /// Проверяет готовую серию на диске, не запуская загрузку.
+        /// Нужно, чтобы после перезапуска плеер сразу брал локальную копию.
+        /// </summary>
+        public bool TryGet(string id, int level, out string relative)
+        {
+            relative = level >= 0 ? Hash(id) + "/master.m3u8" : Hash(id) + ".mp4";
+
+            lock (_sync)
+            {
+                if (_ready.TryGetValue(id, out var cached) && Exists(cached))
+                {
+                    relative = cached;
+                    return true;
+                }
+
+                if (Exists(relative))
+                {
+                    _ready[id] = relative;
+                    return true;
+                }
+            }
+
+            relative = null;
+            return false;
+        }
 
         /// <summary>
         /// Начинает кэширование серии. level &lt; 0 — цельный MP4,
@@ -61,48 +96,64 @@ namespace AnimeAgg.Core.Services
 
             string relative;
             string target;
+            var missing = false;
             CancellationToken token = CancellationToken.None;
 
             lock (_sync)
             {
                 if (_downloads.ContainsKey(id))
                 {
-                    return;
+                    missing = true;
+                    relative = null;
+                    target = null;
                 }
-
-                if (_ready.TryGetValue(id, out var cached) && Exists(cached))
+                else if (_ready.TryGetValue(id, out var cached) && Exists(cached))
                 {
                     Progress?.Invoke(id, 1, 1);
                     Ready?.Invoke(id, cached);
                     return;
                 }
-
-                _ready.Remove(id);
-
-                if (level >= 0)
-                {
-                    relative = Hash(id) + "/master.m3u8";
-                }
                 else
                 {
-                    relative = Hash(id) + ".mp4";
-                }
+                    _ready.Remove(id);
 
-                target = Path.Combine(Directory, relative);
+                    if (level >= 0)
+                    {
+                        relative = Hash(id) + "/master.m3u8";
+                    }
+                    else
+                    {
+                        relative = Hash(id) + ".mp4";
+                    }
 
-                if (!File.Exists(target))
-                {
-                    var cts = new CancellationTokenSource();
-                    _downloads[id] = cts;
-                    token = cts.Token;
+                    target = Path.Combine(Directory, relative);
+
+                    if (!File.Exists(target))
+                    {
+                        var cts = new CancellationTokenSource();
+                        _downloads[id] = cts;
+                        token = cts.Token;
+                        missing = true;
+                    }
+                    else
+                    {
+                        _ready[id] = relative;
+                        Progress?.Invoke(id, 1, 1);
+                        Ready?.Invoke(id, relative);
+                        return;
+                    }
                 }
-                else
-                {
-                    _ready[id] = relative;
-                    Progress?.Invoke(id, 1, 1);
-                    Ready?.Invoke(id, relative);
-                    return;
-                }
+            }
+
+            if (missing)
+            {
+                Absent?.Invoke(id);
+            }
+
+            if (token == CancellationToken.None)
+            {
+                // Уже качается другим запросом.
+                return;
             }
 
             if (level >= 0)
@@ -234,6 +285,65 @@ namespace AnimeAgg.Core.Services
             CleanupDirectory();
         }
 
+        /// <summary>
+        /// Останавливает недокачанные серии, но оставляет готовые файлы на диске.
+        /// Используется при выходе из приложения.
+        /// </summary>
+        public void CancelAll(bool waitForCompletion = false)
+        {
+            List<CancellationTokenSource> sources;
+            lock (_sync)
+            {
+                sources = new List<CancellationTokenSource>(_downloads.Values);
+            }
+
+            foreach (var cts in sources)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch
+                {
+                    // ignorable
+                }
+            }
+
+            if (waitForCompletion)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < deadline)
+                {
+                    lock (_sync)
+                    {
+                        if (_downloads.Count == 0)
+                        {
+                            break;
+                        }
+                    }
+
+                    Thread.Sleep(50);
+                }
+            }
+
+            lock (_sync)
+            {
+                _downloads.Clear();
+            }
+
+            foreach (var cts in sources)
+            {
+                try
+                {
+                    cts.Dispose();
+                }
+                catch
+                {
+                    // ignorable
+                }
+            }
+        }
+
         /* ----------------------------- MP4 ----------------------------- */
 
         private async Task DownloadMp4Async(string id, string url, string relative, CancellationToken ct)
@@ -297,6 +407,7 @@ namespace AnimeAgg.Core.Services
 
                 Progress?.Invoke(id, length, length);
                 Ready?.Invoke(id, relative);
+                TrimCache(id);
             }
             catch (Exception ex)
             {
@@ -384,6 +495,7 @@ namespace AnimeAgg.Core.Services
 
                 Progress?.Invoke(id, files.Count, files.Count);
                 Ready?.Invoke(id, relative);
+                TrimCache(id);
             }
             catch (Exception ex)
             {
@@ -636,6 +748,145 @@ namespace AnimeAgg.Core.Services
             }
         }
 
+        /// <summary>
+        /// После аварийного закрытия чистим только недокачанные серии:
+        /// незавершённые MP4 (.part) и HLS-папки без master.m3u8.
+        /// Готовые серии остаются на диске для офлайн-просмотра.
+        /// </summary>
+        private void CleanupIncomplete()
+        {
+            try
+            {
+                foreach (var part in System.IO.Directory.GetFiles(Directory, "*.part", SearchOption.AllDirectories))
+                {
+                    Delete(part);
+                }
+
+                foreach (var sub in System.IO.Directory.GetDirectories(Directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (!File.Exists(Path.Combine(sub, "master.m3u8")))
+                    {
+                        DeleteDirectory(sub);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[media] incomplete cleanup: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Держит размер кэша в пределах лимита: удаляет самые старые серии,
+        /// не трогая только что скачанную и занятые плеером файлы.
+        /// </summary>
+        private void TrimCache(string keepId)
+        {
+            try
+            {
+                var keep = Hash(keepId);
+                var entries = new List<CacheEntry>();
+                long total = 0;
+
+                foreach (var file in System.IO.Directory.GetFiles(Directory, "*.mp4", SearchOption.TopDirectoryOnly))
+                {
+                    var info = new FileInfo(file);
+                    entries.Add(new CacheEntry
+                    {
+                        Path = file,
+                        IsDirectory = false,
+                        Size = info.Length,
+                        Time = info.LastWriteTimeUtc
+                    });
+                    total += info.Length;
+                }
+
+                foreach (var dir in System.IO.Directory.GetDirectories(Directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var master = Path.Combine(dir, "master.m3u8");
+                    if (!File.Exists(master))
+                    {
+                        continue;
+                    }
+
+                    var size = DirectorySize(dir);
+                    entries.Add(new CacheEntry
+                    {
+                        Path = dir,
+                        IsDirectory = true,
+                        Size = size,
+                        Time = System.IO.Directory.GetLastWriteTimeUtc(master)
+                    });
+                    total += size;
+                }
+
+                var count = entries.Count;
+                var victims = entries
+                    .Where(entry => !string.Equals(Path.GetFileName(entry.Path), keep, StringComparison.Ordinal) &&
+                                    !string.Equals(Path.GetFileNameWithoutExtension(entry.Path), keep, StringComparison.Ordinal))
+                    .OrderBy(entry => entry.Time)
+                    .ToList();
+
+                foreach (var victim in victims)
+                {
+                    if (total <= MaxCacheBytes && count <= MaxCacheItems)
+                    {
+                        break;
+                    }
+
+                    if (victim.IsDirectory)
+                    {
+                        DeleteDirectory(victim.Path);
+                        if (System.IO.Directory.Exists(victim.Path))
+                        {
+                            // Серия занята плеером — попробуем в следующий раз.
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        Delete(victim.Path);
+                        if (File.Exists(victim.Path))
+                        {
+                            continue;
+                        }
+                    }
+
+                    total -= victim.Size;
+                    count--;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[media] trim: " + ex.Message);
+            }
+        }
+
+        private static long DirectorySize(string path)
+        {
+            try
+            {
+                long size = 0;
+                foreach (var file in System.IO.Directory.GetFiles(path, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        size += new FileInfo(file).Length;
+                    }
+                    catch
+                    {
+                        // ignorable
+                    }
+                }
+
+                return size;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private bool Exists(string relative)
         {
             return File.Exists(Path.Combine(Directory, relative));
@@ -744,6 +995,14 @@ namespace AnimeAgg.Core.Services
         {
             public string Url { get; set; }
             public string Name { get; set; }
+        }
+
+        private sealed class CacheEntry
+        {
+            public string Path { get; set; }
+            public bool IsDirectory { get; set; }
+            public long Size { get; set; }
+            public DateTime Time { get; set; }
         }
     }
 }

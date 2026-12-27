@@ -145,6 +145,10 @@
 
                 <div class="controls" id="controls">
                     <div class="controls__timeline">
+                        <div class="seek-preview" id="seekPreview" hidden aria-hidden="true">
+                            <canvas class="seek-preview__canvas" id="seekPreviewCanvas" width="336" height="189"></canvas>
+                            <span class="seek-preview__time" id="seekPreviewTime">0:00</span>
+                        </div>
                         <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Позиция воспроизведения">
                     </div>
 
