@@ -353,6 +353,7 @@ svg {
     overflow-y: auto;
     overflow-x: hidden;
     padding-top: 0;
+    background: var(--bg);
     scroll-behavior: smooth;
 }
 
@@ -388,6 +389,16 @@ svg {
     font-size: 12.5px;
 }
 
+/* ----------------------------- Верхняя зона ----------------------------- */
+
+.top-zone {
+    flex: 0 0 auto;
+    background:
+        radial-gradient(900px 260px at 12% -90%, rgba(139, 92, 246, 0.14), transparent 68%),
+        radial-gradient(700px 200px at 108% -80%, rgba(34, 211, 238, 0.08), transparent 65%),
+        linear-gradient(180deg, rgba(15, 19, 28, 0.94), rgba(7, 9, 13, 0.96));
+}
+
 /* ----------------------------- Вкладки (как в браузере) ----------------------------- */
 
 .window-tabs {
@@ -396,10 +407,25 @@ svg {
     gap: 4px;
     flex: 0 0 auto;
     padding: 5px 12px 0 0;
+    position: relative;
+    z-index: 2;
     background: transparent;
     border: 0;
     overflow-x: auto;
     scrollbar-width: none;
+}
+
+/* Фиолетовая линия зоны: видна везде, кроме активной вкладки. */
+.window-tabs::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background: rgba(139, 92, 246, 0.45);
+    z-index: 0;
+    pointer-events: none;
 }
 
 .window-tabs::-webkit-scrollbar {
@@ -413,10 +439,13 @@ svg {
     max-width: 240px;
     min-width: 120px;
     padding: 7px 10px 8px;
+    position: relative;
+    z-index: 1;
     border: 1px solid var(--border);
-    border-bottom: 1px solid var(--border);
+    border-bottom: 0;
     border-radius: 9px 9px 0 0;
-    background: rgba(255, 255, 255, 0.03);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.03))
+        top left / 100% calc(100% - 1px) no-repeat;
     color: var(--text-dim);
     font-size: 12px;
     font-weight: 600;
@@ -428,14 +457,15 @@ svg {
 
 .wtab:hover {
     color: #fff;
-    background: rgba(139, 92, 246, 0.12);
+    background: linear-gradient(180deg, rgba(139, 92, 246, 0.12), rgba(139, 92, 246, 0.12))
+        top left / 100% calc(100% - 1px) no-repeat;
 }
 
 .wtab.is-active {
     color: #fff;
-    background: transparent;
+    z-index: 2;
+    background: var(--bg);
     border-color: rgba(139, 92, 246, 0.45);
-    border-bottom-color: transparent;
 }
 
 .wtab--home {
@@ -479,8 +509,8 @@ svg {
     flex: 0 0 auto;
     height: var(--tabs-h);
     padding: 0 20px;
-    background: rgba(7, 9, 13, 0.65);
-    border-bottom: 1px solid var(--border);
+    background: transparent;
+    border-bottom: 0;
 }
 
 .tabs {
@@ -994,6 +1024,7 @@ body.is-bookmarks .card__fav {
 /* ----------------------------- Полноэкранный плеер ----------------------------- */
 
 body.is-fullscreen .topbar,
+body.is-fullscreen .top-zone,
 body.is-fullscreen .window-tabs,
 body.is-fullscreen .tabsbar,
 body.is-fullscreen .filterbar,
@@ -1772,7 +1803,7 @@ body.is-fullscreen .embed-frame {
     flex: 0 0 auto;
     padding: 12px 20px;
     border-bottom: 1px solid var(--border);
-    background: rgba(11, 13, 18, 0.92);
+    background: var(--bg);
     backdrop-filter: blur(14px);
 }
 

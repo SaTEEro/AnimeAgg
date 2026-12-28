@@ -69,22 +69,24 @@
         </div>
     </header>
 
-    <!-- ======================= Вкладки разделов ======================= -->
-    <nav class="tabsbar">
-        <div class="tabs" id="tabs" role="tablist"></div>
-        <div class="tabsbar__meta" id="catalogMeta">Загрузка каталога…</div>
+    <!-- ======================= Верхняя зона: вкладки разделов и тайтлов ======================= -->
+    <div class="top-zone">
+        <nav class="tabsbar">
+            <div class="tabs" id="tabs" role="tablist"></div>
+            <div class="tabsbar__meta" id="catalogMeta">Загрузка каталога…</div>
 
-        <label class="tabsbar__filter" title="Сортировка по источнику">
-            <span class="tabsbar__filter-label">Источник</span>
-            <span class="field__control">
-                <select class="select select--compact" id="sourceSelect" aria-label="Источник"></select>
-                <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
-            </span>
-        </label>
-    </nav>
+            <label class="tabsbar__filter" title="Сортировка по источнику">
+                <span class="tabsbar__filter-label">Источник</span>
+                <span class="field__control">
+                    <select class="select select--compact" id="sourceSelect" aria-label="Источник"></select>
+                    <svg class="field__arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>
+                </span>
+            </label>
+        </nav>
 
-    <!-- ======================= Вкладки (как в браузере) ======================= -->
-    <div class="window-tabs" id="windowTabs" role="tablist" aria-label="Открытые вкладки"></div>
+        <!-- Вкладки (как в браузере) -->
+        <div class="window-tabs" id="windowTabs" role="tablist" aria-label="Открытые вкладки"></div>
+    </div>
 
     <!-- ======================= Фильтры (кнопка «Подобрать») ======================= -->
     <div class="filterbar" id="filtersRow">
