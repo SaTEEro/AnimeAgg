@@ -352,7 +352,7 @@ svg {
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding-top: 6px;
+    padding-top: 0;
     scroll-behavior: smooth;
 }
 
@@ -414,7 +414,7 @@ svg {
     min-width: 120px;
     padding: 7px 10px 8px;
     border: 1px solid var(--border);
-    border-bottom: 0;
+    border-bottom: 1px solid var(--border);
     border-radius: 9px 9px 0 0;
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-dim);
@@ -435,6 +435,7 @@ svg {
     color: #fff;
     background: transparent;
     border-color: rgba(139, 92, 246, 0.45);
+    border-bottom-color: transparent;
 }
 
 .wtab--home {
