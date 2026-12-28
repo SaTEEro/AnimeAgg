@@ -192,8 +192,8 @@ namespace AnimeAgg.App
         }
 
         /// <summary>
-        /// В полноэкранном режиме убираем скругление и 1px рамку DWM,
-        /// из-за которой по краям экрана оставалась тонкая полоса.
+        /// Оставляет скругление окна, но убирает 1px серую рамку DWM —
+        /// и в обычном, и в полноэкранном режиме.
         /// </summary>
         private void SetWindowChrome(bool fullscreen)
         {
@@ -205,10 +205,8 @@ namespace AnimeAgg.App
                 DwmSetWindowAttribute(Handle, 33, ref corners, sizeof(int));
 
                 // DWMWA_BORDER_COLOR = 34
-                // DWMWA_COLOR_NONE = 0xFFFFFFFE, DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
-                var border = fullscreen
-                    ? unchecked((int)0xFFFFFFFE)
-                    : unchecked((int)0xFFFFFFFF);
+                // DWMWA_COLOR_NONE = 0xFFFFFFFE
+                var border = unchecked((int)0xFFFFFFFE);
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
             }
             catch
