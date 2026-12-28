@@ -160,6 +160,15 @@ namespace AnimeAgg.App
                 UpdateFramePadding();
                 SendWindowState();
             };
+            Deactivate += (s, e) =>
+            {
+                // Alt+Tab в полноэкранном режиме: выходим из него, чтобы
+                // окно не удерживало фокус и не перекрывало другие приложения.
+                if (_isFullscreen)
+                {
+                    SetFullscreen(false);
+                }
+            };
             FormClosed += (s, e) =>
             {
                 _catalog.Cancel();
@@ -425,12 +434,12 @@ namespace AnimeAgg.App
             {
                 _restoreBounds = Bounds;
                 _restoreState = WindowState;
+                _isFullscreen = true;
 
                 WindowState = FormWindowState.Normal;
                 var screen = Screen.FromControl(this);
                 Bounds = screen.Bounds;
                 TopMost = true;
-                _isFullscreen = true;
                 SetWindowChrome(true);
             }
             else
@@ -459,7 +468,8 @@ namespace AnimeAgg.App
             Send(new Dictionary<string, object>
             {
                 { "type", "window.state" },
-                { "maximized", WindowState == FormWindowState.Maximized }
+                { "maximized", WindowState == FormWindowState.Maximized },
+                { "fullscreen", _isFullscreen }
             });
         }
 
@@ -601,6 +611,10 @@ namespace AnimeAgg.App
                         await SearchCatalogExtraAsync(message).ConfigureAwait(true);
                         break;
 
+                    case "catalog.find":
+                        await FindCatalogAsync(message).ConfigureAwait(true);
+                        break;
+
                     case "player.open":
                         await OpenPlayerAsync(message).ConfigureAwait(true);
                         break;
@@ -642,12 +656,14 @@ namespace AnimeAgg.App
                         _media.Start(
                             JsonUtil.GetString(message, "id"),
                             JsonUtil.GetString(message, "url"),
-                            JsonUtil.GetInt(message, "level"));
+                            JsonUtil.GetInt(message, "level"),
+                            JsonUtil.GetString(message, "owner"));
                         break;
 
                     case "media.lookup":
                     {
                         var request = JsonUtil.GetInt(message, "request");
+                        var owner = JsonUtil.GetString(message, "owner");
                         var ready = new List<Dictionary<string, object>>();
 
                         foreach (var item in JsonUtil.GetList(message, "items"))
@@ -656,6 +672,7 @@ namespace AnimeAgg.App
                             var level = JsonUtil.GetInt(item, "level");
                             if (_media.TryGet(id, level, out var relative))
                             {
+                                _media.AssignOwner(id, owner);
                                 ready.Add(new Dictionary<string, object>
                                 {
                                     { "id", id },
@@ -672,6 +689,10 @@ namespace AnimeAgg.App
                         });
                         break;
                     }
+
+                    case "media.clearTitle":
+                        _media.ClearTitle(JsonUtil.GetString(message, "owner"));
+                        break;
 
                     case "media.clear":
                         _media.ClearAll();
@@ -1017,6 +1038,34 @@ namespace AnimeAgg.App
                     { "message", ex.Message }
                 });
             }
+        }
+
+        private async Task FindCatalogAsync(Dictionary<string, object> message)
+        {
+            var request = JsonUtil.GetInt(message, "request");
+            var query = JsonUtil.GetString(message, "query").Trim();
+            var items = new List<Dictionary<string, object>>();
+
+            try
+            {
+                if (query.Length >= 2)
+                {
+                    var found = await _catalog.SearchAsync(query, CancellationToken.None).ConfigureAwait(true);
+                    items = found.Select(ToItemDto).ToList();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[find] " + ex.Message);
+            }
+
+            Send(new Dictionary<string, object>
+            {
+                { "type", "catalog.find.result" },
+                { "request", request },
+                { "query", query },
+                { "items", items }
+            });
         }
 
         private async Task SearchCatalogExtraAsync(Dictionary<string, object> message)

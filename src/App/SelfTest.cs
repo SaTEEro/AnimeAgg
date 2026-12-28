@@ -258,6 +258,91 @@ namespace AnimeAgg.App
                     }
                 }
 
+                report.AppendLine();
+                report.AppendLine("== AniLiberty ==");
+                var aniliberty = new AniLibertyProvider();
+                var aliCandidates = new List<CatalogEntry>();
+
+                foreach (var section in aniliberty.Sections)
+                {
+                    var page = await aniliberty
+                        .GetCatalogPageAsync(section, 1, CancellationToken.None)
+                        .ConfigureAwait(false);
+
+                    report.AppendLine(string.Format(
+                        "section {0} ({1}): {2} items, totalPages={3}",
+                        section.Id,
+                        section.Name,
+                        page.Items.Count,
+                        page.TotalPages));
+
+                    foreach (var entry in page.Items.Take(2))
+                    {
+                        report.AppendLine(string.Format(
+                            "  #{0} {1} | {2} | {3} | {4} | {5}",
+                            entry.Position,
+                            entry.Title,
+                            entry.Year,
+                            entry.SeasonLabel,
+                            entry.Status,
+                            entry.CoverUrl));
+                    }
+
+                    aliCandidates.AddRange(page.Items.Take(6));
+                }
+
+                if (aliCandidates.Count > 0)
+                {
+                    var playable = false;
+                    foreach (var candidate in aliCandidates)
+                    {
+                        try
+                        {
+                            var aliInfo = await aniliberty
+                                .GetPlaybackInfoAsync(candidate.Url, CancellationToken.None)
+                                .ConfigureAwait(false);
+                            var aliPlaylist = await aniliberty
+                                .GetPlaylistAsync(aliInfo, CancellationToken.None)
+                                .ConfigureAwait(false);
+
+                            var qualityText = "-";
+                            if (aliPlaylist.Items.Count > 0)
+                            {
+                                var aliSources = await aniliberty
+                                    .GetVideoSourcesAsync(aliPlaylist.Items[0].VkId, CancellationToken.None)
+                                    .ConfigureAwait(false);
+                                qualityText = string.Join(", ", aliSources.Qualities.Select(q => q.Label));
+                            }
+
+                            var line = string.Format(
+                                "aniliberty ({0}): embed={1}, aggr={2}, seasons=[{3}], episodes={4}, voices={5}, qualities={6}",
+                                candidate.Title,
+                                string.IsNullOrEmpty(aliInfo.EmbedUrl) ? "-" : aliInfo.EmbedUrl,
+                                aliInfo.Aggregator,
+                                string.Join(",", aliPlaylist.Items.Select(i => i.Season).Distinct().OrderBy(s => s)),
+                                aliPlaylist.Items.Select(i => i.Episode).Distinct().Count(),
+                                aliPlaylist.Items.Select(i => i.VoiceStudio).Distinct().Count(),
+                                qualityText);
+
+                            report.AppendLine(line);
+                            if (aliPlaylist.Items.Count > 0)
+                            {
+                                playable = true;
+                                break;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            report.AppendLine("aniliberty (" + candidate.Title + "): " + ex.Message);
+                        }
+                    }
+
+                    if (!playable)
+                    {
+                        report.AppendLine("aniliberty: ни один из первых тайтлов не отдал видео (возможно, анонсы).");
+                    }
+                }
+
                 report.AppendLine("RESULT: OK");
             }
             catch (Exception ex)

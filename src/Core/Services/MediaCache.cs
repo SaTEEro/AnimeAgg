@@ -23,16 +23,19 @@ namespace AnimeAgg.Core.Services
     public sealed class MediaCache
     {
         private readonly object _sync = new object();
+        private readonly object _ownersFileSync = new object();
         private readonly Dictionary<string, CancellationTokenSource> _downloads =
             new Dictionary<string, CancellationTokenSource>(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _ready =
             new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _owners =
+            new Dictionary<string, string>(StringComparer.Ordinal);
+
+        private readonly string _ownersPath;
 
         // Готовые серии не удаляем при выходе и держим разумный лимит на диске.
         private const long MaxCacheBytes = 10L * 1024 * 1024 * 1024;
         private const int MaxCacheItems = 15;
-
-        private static readonly string[] PlaylistExtensions = { ".m3u8" };
 
         public MediaCache()
         {
@@ -41,10 +44,14 @@ namespace AnimeAgg.Core.Services
                 "AnimeAgg",
                 "media");
             System.IO.Directory.CreateDirectory(Directory);
+            _ownersPath = Path.Combine(Directory, "owners.tsv");
+
+            LoadOwners();
 
             // После аварийного закрытия удаляем только недокачанные файлы,
             // готовые серии оставляем для офлайн-просмотра.
             CleanupIncomplete();
+            PruneOwners();
         }
 
         public string Directory { get; private set; }
@@ -84,15 +91,87 @@ namespace AnimeAgg.Core.Services
         }
 
         /// <summary>
+        /// Привязывает серию к тайтлу (вкладке), чтобы при её закрытии
+        /// можно было удалить все скачанные серии этого тайтла.
+        /// </summary>
+        public void AssignOwner(string id, string owner)
+        {
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(owner))
+            {
+                return;
+            }
+
+            var normalized = owner.Trim();
+            var changed = false;
+
+            lock (_sync)
+            {
+                if (!_owners.TryGetValue(id, out var existing) ||
+                    !string.Equals(existing, normalized, StringComparison.Ordinal))
+                {
+                    _owners[id] = normalized;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                SaveOwners();
+            }
+        }
+
+        /// <summary>
+        /// Удаляет из кэша все серии указанного тайтла (например, при
+        /// закрытии его вкладки).
+        /// </summary>
+        public void ClearTitle(string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner))
+            {
+                return;
+            }
+
+            var normalized = owner.Trim();
+            List<string> ids;
+
+            lock (_sync)
+            {
+                ids = _owners
+                    .Where(pair => string.Equals(pair.Value, normalized, StringComparison.Ordinal))
+                    .Select(pair => pair.Key)
+                    .ToList();
+
+                foreach (var id in ids)
+                {
+                    _owners.Remove(id);
+                }
+            }
+
+            if (ids.Count == 0)
+            {
+                return;
+            }
+
+            SaveOwners();
+
+            foreach (var id in ids)
+            {
+                Drop(id);
+            }
+        }
+
+        /// <summary>
         /// Начинает кэширование серии. level &lt; 0 — цельный MP4,
         /// иначе — HLS, где level это индекс варианта качества в мастере.
         /// </summary>
-        public void Start(string id, string url, int level)
+        public void Start(string id, string url, int level, string owner = null)
         {
             if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(url))
             {
                 return;
             }
+
+            AssignOwner(id, owner);
 
             string relative;
             string target;
@@ -175,12 +254,18 @@ namespace AnimeAgg.Core.Services
             }
 
             string relative = null;
+            var ownerRemoved = false;
             lock (_sync)
             {
                 if (_ready.TryGetValue(id, out var cached))
                 {
                     relative = cached;
                     _ready.Remove(id);
+                }
+
+                if (_owners.Remove(id))
+                {
+                    ownerRemoved = true;
                 }
 
                 if (_downloads.TryGetValue(id, out var cts))
@@ -196,6 +281,11 @@ namespace AnimeAgg.Core.Services
                         // ignorable
                     }
                 }
+            }
+
+            if (ownerRemoved)
+            {
+                SaveOwners();
             }
 
             var hash = Hash(id);
@@ -234,6 +324,7 @@ namespace AnimeAgg.Core.Services
             {
                 sources = new List<CancellationTokenSource>(_downloads.Values);
                 _ready.Clear();
+                _owners.Clear();
             }
 
             foreach (var cts in sources)
@@ -749,6 +840,118 @@ namespace AnimeAgg.Core.Services
         }
 
         /// <summary>
+        /// Загружает привязку серий к тайтлам, чтобы очистка при закрытии
+        /// вкладки работала и после перезапуска приложения.
+        /// </summary>
+        private void LoadOwners()
+        {
+            try
+            {
+                if (!File.Exists(_ownersPath))
+                {
+                    return;
+                }
+
+                foreach (var line in File.ReadAllLines(_ownersPath, Encoding.UTF8))
+                {
+                    if (string.IsNullOrWhiteSpace(line))
+                    {
+                        continue;
+                    }
+
+                    var tab = line.IndexOf('\t');
+                    if (tab <= 0 || tab >= line.Length - 1)
+                    {
+                        continue;
+                    }
+
+                    var id = line.Substring(0, tab);
+                    var owner = line.Substring(tab + 1).Trim();
+                    if (id.Length > 0 && owner.Length > 0)
+                    {
+                        _owners[id] = owner;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[media] owners load: " + ex.Message);
+            }
+        }
+
+        private void SaveOwners()
+        {
+            try
+            {
+                List<string> lines;
+                lock (_sync)
+                {
+                    lines = new List<string>(_owners.Count);
+                    foreach (var pair in _owners)
+                    {
+                        lines.Add(pair.Key + "\t" + pair.Value);
+                    }
+                }
+
+                lock (_ownersFileSync)
+                {
+                    var temp = _ownersPath + ".tmp";
+
+                    if (lines.Count == 0)
+                    {
+                        Delete(_ownersPath);
+                        Delete(temp);
+                        return;
+                    }
+
+                    File.WriteAllLines(temp, lines, new UTF8Encoding(false));
+                    if (File.Exists(_ownersPath))
+                    {
+                        File.Delete(_ownersPath);
+                    }
+
+                    File.Move(temp, _ownersPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[media] owners save: " + ex.Message);
+            }
+        }
+
+        /// <summary>Убирает из индекса записи, чьих файлов уже нет на диске.</summary>
+        private void PruneOwners()
+        {
+            var changed = false;
+
+            lock (_sync)
+            {
+                foreach (var id in _owners.Keys.ToList())
+                {
+                    if (_downloads.ContainsKey(id))
+                    {
+                        continue;
+                    }
+
+                    var hash = Hash(id);
+                    var mp4 = Path.Combine(Directory, hash + ".mp4");
+                    var dir = Path.Combine(Directory, hash);
+
+                    if (!File.Exists(mp4) && !System.IO.Directory.Exists(dir))
+                    {
+                        _owners.Remove(id);
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed)
+            {
+                SaveOwners();
+            }
+        }
+
+        /// <summary>
         /// После аварийного закрытия чистим только недокачанные серии:
         /// незавершённые MP4 (.part) и HLS-папки без master.m3u8.
         /// Готовые серии остаются на диске для офлайн-просмотра.
@@ -860,6 +1063,8 @@ namespace AnimeAgg.Core.Services
             {
                 Debug.WriteLine("[media] trim: " + ex.Message);
             }
+
+            PruneOwners();
         }
 
         private static long DirectorySize(string path)

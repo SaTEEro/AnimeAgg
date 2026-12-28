@@ -14,7 +14,8 @@ namespace AnimeAgg.Core.Providers
         {
             new AnimeVostProvider(),
             new DreamersCastProvider(),
-            new AnimeGoProvider()
+            new AnimeGoProvider(),
+            new AniLibertyProvider()
         };
 
         public static IReadOnlyList<IAnimeProvider> All

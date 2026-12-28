@@ -40,6 +40,7 @@
         search: { items: [], mainItems: [], extraItems: [], loading: false, query: '', visible: 60, extras: [], titles: [], titlesReady: false, fullLoaded: false, page: 0, total: 0 },
         currentItem: null,
         currentSourceId: null,
+        playerTitle: '',
         lastGoodSource: null,
         failedSources: Object.create(null),
         fallbackPending: false,
@@ -76,6 +77,11 @@
     let tabsStorageReady = false;
     let currentFiltered = [];
     let virtualRaf = 0;
+    let seasonLinkToken = 0;
+    let seasonFindSeq = 0;
+    const seasonFindWaiters = new Map();
+    const seasonFindCache = new Map();
+    const discoveredCards = new Map();
 
     /* ------------------------- Утилиты ------------------------- */
 
@@ -1076,7 +1082,9 @@
                 result.related = (related || [])
                     .filter((link) => link && link.anime)
                     .map((link) => ({
+                        id: link.anime.id || 0,
                         title: link.anime.russian || link.anime.name,
+                        altTitle: link.anime.name || '',
                         relation: link.relation_russian || link.relation || '',
                         kind: link.anime.kind || '',
                         year: String(link.anime.aired_on || '').slice(0, 4),
@@ -1094,6 +1102,8 @@
         }
 
         return {
+            similarity: similarity,
+
             onChange(callback) {
                 onChange = callback;
             },
@@ -2596,15 +2606,44 @@
                 item.sources.length + '</span>');
         }
 
-        const sources = item.sources.map((source) => {
+        const sourceButton = (source) => {
             const title = source.sourceName + (source.episode ? ' · ' + source.episode : '');
-            return '<button class="src" type="button" data-action="open" data-source="' + escapeHtml(source.sourceId) +
-                '" data-url="' + escapeHtml(source.url) + '" title="' + escapeHtml(title) + '">' +
+            return '<button class="src" type="button" data-action="open" data-explicit="1" data-source="' +
+                escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) + '" title="' +
+                escapeHtml(title) + '">' +
                 '<span class="src__dot"></span>' +
                 '<span class="src__name">' + escapeHtml(source.sourceName) + '</span>' +
-                '<span class="src__pos">#' + Number(source.position || 0) + '</span>' +
                 '</button>';
-        }).join('');
+        };
+
+        let sources = '';
+        if (item.sources.length > 1) {
+            const menuItems = item.sources.map((source) => {
+                const title = source.sourceName + (source.episode ? ' · ' + source.episode : '');
+                return '<button class="src-menu__item" type="button" role="menuitem" data-action="open" data-explicit="1" data-source="' +
+                    escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) + '" title="' +
+                    escapeHtml(title) + '">' +
+                    '<span class="src__dot"></span>' +
+                    '<span class="src-menu__text">' +
+                    '<span class="src-menu__name">' + escapeHtml(source.sourceName) + '</span>' +
+                    (source.episode
+                        ? '<span class="src-menu__ep">' + escapeHtml(source.episode) + '</span>'
+                        : '') +
+                    '</span>' +
+                    '</button>';
+            }).join('');
+
+            sources = '<div class="src-group">' +
+                '<button class="src src--group" type="button" data-action="sources" aria-haspopup="true" aria-expanded="false" title="Показать источники">' +
+                '<span class="src__dot"></span>' +
+                '<span class="src__name">Источники: ' + item.sources.length + '</span>' +
+                '<svg class="src__chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>' +
+                '</button>' +
+                '<div class="src-menu" role="menu">' + menuItems + '</div>' +
+                '</div>';
+        } else if (item.sources.length === 1) {
+            sources = sourceButton(item.sources[0]);
+        }
 
         const meta = [item.year, item.season, item.sources.length > 1 ? item.sources.length + ' ' +
         pluralize(item.sources.length, 'источник', 'источника', 'источников') : '']
@@ -2978,6 +3017,14 @@
             return found;
         }
 
+        // Карточка сезона, найденная поиском по Shikimori, но ещё не
+        // загруженная в текущую ленту.
+        for (const item of discoveredCards.values()) {
+            if (item.sources && item.sources.some((source) => source.url === url)) {
+                return item;
+            }
+        }
+
         state.data.forEach((section) => {
             if (found) {
                 return;
@@ -2987,6 +3034,271 @@
         });
 
         return found;
+    }
+
+    /* ------------------------- Связка сезонов (Shikimori) ------------------------- */
+
+    function seasonNumberFromTitle(title) {
+        return window.PlayerView && typeof window.PlayerView.seasonNumber === 'function'
+            ? window.PlayerView.seasonNumber(title)
+            : 0;
+    }
+
+    function loadedCards() {
+        const cards = [];
+        const seen = new Set();
+
+        const push = (item) => {
+            if (!item || !item.id || seen.has(item.id)) {
+                return;
+            }
+
+            seen.add(item.id);
+            cards.push(item);
+        };
+
+        state.data.forEach((section) => (section.items || []).forEach(push));
+        (state.search.items || []).forEach(push);
+        (state.search.mainItems || []).forEach(push);
+        (state.search.extraItems || []).forEach(push);
+
+        for (const item of discoveredCards.values()) {
+            push(item);
+        }
+
+        try {
+            bookmarkItems().forEach(push);
+        } catch (error) {
+            /* noop */
+        }
+
+        return cards;
+    }
+
+    function matchSeasonCard(cards, titles, expectedSeason) {
+        const wanted = (titles || []).filter(Boolean);
+        let best = null;
+        let bestScore = 0;
+
+        wanted.forEach((title) => {
+            const target = normalize(title);
+            if (!target) {
+                return;
+            }
+
+            (cards || []).forEach((card) => {
+                const key = normalize(card.title);
+                if (!key) {
+                    return;
+                }
+
+                if (state.currentItem && card.id === state.currentItem.id) {
+                    return;
+                }
+
+                if (state.playerTitle && key === normalize(state.playerTitle)) {
+                    return;
+                }
+
+                const cardSeason = seasonNumberFromTitle(card.title);
+                if (expectedSeason > 0 && cardSeason > 0 && cardSeason !== expectedSeason) {
+                    return;
+                }
+
+                let score = key === target ? 1 : window.AppShiki.similarity(key, target);
+                if (expectedSeason > 0 && cardSeason === 0) {
+                    score -= 0.06;
+                }
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = card;
+                }
+            });
+        });
+
+        return bestScore >= 0.82 ? best : null;
+    }
+
+    function findCardsByQuery(query) {
+        const key = normalize(query);
+        if (!key) {
+            return Promise.resolve([]);
+        }
+
+        if (seasonFindCache.has(key)) {
+            return Promise.resolve(seasonFindCache.get(key));
+        }
+
+        return new Promise((resolve) => {
+            seasonFindSeq += 1;
+            const request = seasonFindSeq;
+            const timer = setTimeout(() => {
+                seasonFindWaiters.delete(request);
+                resolve([]);
+            }, 15000);
+
+            seasonFindWaiters.set(request, { resolve: resolve, timer: timer });
+            Bridge.send('catalog.find', { request: request, query: query });
+        }).then((items) => {
+            (items || []).forEach((item) => {
+                if (!item || !item.id) {
+                    return;
+                }
+
+                discoveredCards.set(item.id, item);
+                if (discoveredCards.size > 80) {
+                    const first = discoveredCards.keys().next().value;
+                    if (first) {
+                        discoveredCards.delete(first);
+                    }
+                }
+            });
+
+            if (items && items.length > 0) {
+                if (seasonFindCache.size > 30) {
+                    seasonFindCache.clear();
+                }
+
+                seasonFindCache.set(key, items);
+            }
+
+            return items || [];
+        });
+    }
+
+    async function loadSeasonLinks(message) {
+        const title = message && message.title;
+        if (!title || !window.AppShiki) {
+            return;
+        }
+
+        const token = ++seasonLinkToken;
+        const tab = activeTab();
+        const item = tab && tab.request ? tab.request.item : null;
+        const sources = tab && tab.request ? (tab.request.sources || []) : [];
+        window.AppShiki.ensure([item || { title: title, sources: sources }], true);
+
+        let page = null;
+        for (let attempt = 0; attempt < 12; attempt++) {
+            try {
+                page = await new Promise((resolve) => window.AppShiki.loadPage(title, resolve));
+            } catch (error) {
+                page = null;
+            }
+
+            if (token !== seasonLinkToken || state.playerTitle !== title) {
+                return;
+            }
+
+            if (page && page.related) {
+                break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+
+        if (!page || !page.related || page.related.length === 0) {
+            return;
+        }
+
+        const baseCards = loadedCards();
+        const seasons = message.seasons || [];
+        const titleSeason = seasonNumberFromTitle(title);
+        const currentNumber = titleSeason || (seasons.length === 1 ? 1 : 0);
+
+        const localNumbers = new Set();
+        seasons.forEach((season) => {
+            const value = seasons.length === 1
+                ? (currentNumber || 1)
+                : Number(season.season) || 0;
+            localNumbers.add(value);
+        });
+
+        const result = [];
+        const used = new Set();
+
+        for (const related of page.related) {
+            if (token !== seasonLinkToken || state.playerTitle !== title) {
+                return;
+            }
+
+            const relation = normalize(related.relation);
+            const isSequel = relation.indexOf('sequel') >= 0 || relation.indexOf('продолжение') >= 0;
+            const isPrequel = relation.indexOf('prequel') >= 0 || relation.indexOf('предыстория') >= 0;
+            if (!isSequel && !isPrequel) {
+                continue;
+            }
+
+            let seasonNumber = seasonNumberFromTitle(related.title) ||
+                seasonNumberFromTitle(related.altTitle);
+            if (!seasonNumber) {
+                const base = currentNumber || 1;
+                seasonNumber = isSequel ? base + 1 : base - 1;
+            }
+
+            if (seasonNumber <= 0 || localNumbers.has(seasonNumber) || used.has(seasonNumber)) {
+                continue;
+            }
+
+            const titles = [related.title, related.altTitle];
+            let card = matchSeasonCard(baseCards, titles, seasonNumber);
+
+            if (!card) {
+                const found = await findCardsByQuery(related.title);
+                if (token !== seasonLinkToken || state.playerTitle !== title) {
+                    return;
+                }
+
+                card = matchSeasonCard(found, titles, seasonNumber);
+            }
+
+            if (!card && related.altTitle && related.altTitle !== related.title) {
+                const found = await findCardsByQuery(related.altTitle);
+                if (token !== seasonLinkToken || state.playerTitle !== title) {
+                    return;
+                }
+
+                card = matchSeasonCard(found, titles, seasonNumber);
+            }
+
+            if (!card) {
+                continue;
+            }
+
+            baseCards.push(card);
+
+            if (state.currentItem && card.id === state.currentItem.id) {
+                continue;
+            }
+
+            const cardSources = (card.sources || []).filter((source) =>
+                source && source.url && source.sourceId);
+            if (cardSources.length === 0) {
+                continue;
+            }
+
+            const sameSource = cardSources.find((source) => source.sourceId === message.sourceId);
+            const best = cardSources.slice().sort((a, b) => sourceScore(b) - sourceScore(a))[0];
+            const selected = sameSource || best;
+            if (!selected) {
+                continue;
+            }
+
+            used.add(seasonNumber);
+            result.push({
+                season: seasonNumber,
+                label: 'Сезон ' + seasonNumber + ' — ' + (related.title || related.altTitle),
+                sourceId: selected.sourceId,
+                url: selected.url
+            });
+        }
+
+        result.sort((a, b) => a.season - b.season);
+
+        if (token === seasonLinkToken && state.playerTitle === title && window.PlayerView) {
+            window.PlayerView.setExternalSeasons(result);
+        }
     }
 
     function savedSourceFor(item) {
@@ -3032,6 +3344,15 @@
         } catch (error) {
             return null;
         }
+    }
+
+    function isGenericTabTitle(title) {
+        const text = String(title || '').trim().toLowerCase();
+        return !text ||
+            text === 'плеер' ||
+            text === 'тайтл' ||
+            text === 'загрузка…' ||
+            text === 'загрузка...';
     }
 
     function saveTabs() {
@@ -3102,7 +3423,9 @@
             restored.push({
                 id: id,
                 kind: 'title',
-                title: entry.title || (item && item.title) || 'Плеер',
+                title: !isGenericTabTitle(entry.title)
+                    ? entry.title
+                    : ((item && !isGenericTabTitle(item.title)) ? item.title : 'Загрузка…'),
                 request: {
                     item: item,
                     sourceId: entry.sourceId,
@@ -3137,7 +3460,7 @@
             tab = {
                 id: 'tab' + state.tabSeq,
                 kind: 'title',
-                title: item ? item.title : 'Плеер',
+                title: item ? item.title : 'Загрузка…',
                 request: { item: item, sourceId: sourceId, detailUrl: url, sources: sources }
             };
             state.tabs.push(tab);
@@ -3167,7 +3490,9 @@
             const active = tab.id === state.activeTabId;
             const title = tab.kind === 'home'
                 ? 'Каталог'
-                : ((tab.request && tab.request.item && tab.request.item.title) || tab.title || 'Плеер');
+                : (!isGenericTabTitle(tab.title)
+                    ? tab.title
+                    : ((tab.request && tab.request.item && tab.request.item.title) || 'Тайтл'));
 
             return '<button class="wtab' + (active ? ' is-active' : '') +
                 (tab.kind === 'home' ? ' wtab--home' : '') + '" type="button" role="tab" ' +
@@ -3231,7 +3556,9 @@
         el.catalogView.hidden = true;
         el.playerView.hidden = false;
         document.body.classList.add('is-player');
-        document.title = ((tab.request.item && tab.request.item.title) || tab.title || 'Плеер') + ' — AnimeAgg';
+        document.title = (!isGenericTabTitle(tab.title)
+            ? tab.title
+            : ((tab.request.item && tab.request.item.title) || 'Тайтл')) + ' — AnimeAgg';
 
         if (playerRequest !== tab.request) {
             if (PlayerView.pause) {
@@ -3264,6 +3591,15 @@
             playerRequest = null;
             PlayerView.reset();
             Bridge.send('player.close');
+            seasonLinkToken += 1;
+            state.playerTitle = '';
+        }
+
+        // Закрыли вкладку тайтла — удаляем все его скачанные серии.
+        const cacheOwner = (tab.request && tab.request.item && tab.request.item.id) ||
+            (tab.request && tab.request.detailUrl) || '';
+        if (cacheOwner) {
+            Bridge.send('media.clearTitle', { owner: cacheOwner });
         }
 
         if (state.activeTabId === id) {
@@ -3639,6 +3975,31 @@
                 return;
             }
 
+            const sourcesToggle = event.target.closest('[data-action="sources"]');
+            if (sourcesToggle) {
+                event.preventDefault();
+                event.stopPropagation();
+
+                const group = sourcesToggle.closest('.src-group');
+                if (group) {
+                    const willOpen = !group.classList.contains('is-open');
+                    el.grid.querySelectorAll('.src-group.is-open').forEach((other) => {
+                        if (other !== group) {
+                            other.classList.remove('is-open');
+                            const btn = other.querySelector('[data-action="sources"]');
+                            if (btn) {
+                                btn.setAttribute('aria-expanded', 'false');
+                            }
+                        }
+                    });
+
+                    group.classList.toggle('is-open', willOpen);
+                    sourcesToggle.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+                }
+
+                return;
+            }
+
             const target = event.target.closest('[data-action="open"]');
             if (!target || !el.grid.contains(target)) {
                 return;
@@ -3648,8 +4009,8 @@
             let sourceId = target.getAttribute('data-source') || 'animevost';
 
             // Клик по самой карточке открывает сохранённый источник.
-            // Клик по конкретной кнопке источника — всегда явный выбор.
-            if (!target.classList.contains('src')) {
+            // Клик по конкретному источнику — всегда явный выбор.
+            if (!target.classList.contains('src') && target.getAttribute('data-explicit') !== '1') {
                 const item = findItem(url);
                 const saved = savedSourceFor(item);
                 if (saved) {
@@ -3661,6 +4022,20 @@
             if (url) {
                 navigate(watchHash(sourceId, url));
             }
+        });
+
+        document.addEventListener('click', (event) => {
+            if (event.target.closest('.src-group')) {
+                return;
+            }
+
+            document.querySelectorAll('.src-group.is-open').forEach((group) => {
+                group.classList.remove('is-open');
+                const btn = group.querySelector('[data-action="sources"]');
+                if (btn) {
+                    btn.setAttribute('aria-expanded', 'false');
+                }
+            });
         });
 
         el.tabs.addEventListener('click', (event) => {
@@ -4146,9 +4521,31 @@
             updateMeta();
         });
 
+        Bridge.on('catalog.find.result', (message) => {
+            const waiter = seasonFindWaiters.get(message.request);
+            if (!waiter) {
+                return;
+            }
+
+            seasonFindWaiters.delete(message.request);
+            clearTimeout(waiter.timer);
+            waiter.resolve(message.items || []);
+        });
+
         Bridge.on('toast', (message) => toast(message.kind, message.message));
 
-        Bridge.on('player.info', (message) => PlayerView.handleInfo(message));
+        Bridge.on('player.info', (message) => {
+            state.playerTitle = message.title || '';
+            const tab = activeTab();
+            if (tab && tab.kind === 'title' && message.title) {
+                tab.title = message.title;
+                document.title = message.title + ' — AnimeAgg';
+                renderWindowTabs();
+                saveTabs();
+            }
+            PlayerView.handleInfo(message);
+            loadSeasonLinks(message).catch(() => {});
+        });
         Bridge.on('player.sources', (message) => PlayerView.handleSources(message));
         Bridge.on('player.error', (message) => PlayerView.handleError(message));
         Bridge.on('media.progress', (message) => PlayerView.handleMediaProgress(message));
@@ -4162,6 +4559,10 @@
             el.winMaxBtn.innerHTML = maximized ? ICON_RESTORE : ICON_MAXIMIZE;
             el.winMaxBtn.title = maximized ? 'Восстановить' : 'Развернуть';
             el.winMaxBtn.setAttribute('aria-label', el.winMaxBtn.title);
+
+            if (window.PlayerView && typeof window.PlayerView.syncFullscreen === 'function') {
+                window.PlayerView.syncFullscreen(!!message.fullscreen);
+            }
         });
     }
 
@@ -4296,6 +4697,9 @@
                     return;
                 }
 
+                navigate(watchHash(sourceId, url));
+            },
+            onSeasonSwitch: (sourceId, url) => {
                 navigate(watchHash(sourceId, url));
             },
             onSourceReady: (sourceId, url) => rememberGoodSource(sourceId, url),

@@ -503,6 +503,8 @@ namespace AnimeAgg.Core.Providers
 
                             if (!string.IsNullOrEmpty(fallback.Url))
                             {
+                                // Нативный плейлист короче списка серий: чтобы все
+                                // серии остались доступны, показываем плеер источника.
                                 info.EmbedUrl = fallback.Url;
                                 return info;
                             }

@@ -19,7 +19,8 @@ namespace AnimeAgg.Core.Providers
     /// Каталог сайта (POST-API) сейчас отвечает 500, поэтому список релизов
     /// строится по sitemap: ссылки + разбор страниц релизов (название, обложка,
     /// год, сезон, число серий). Индекс кэшируется на диск.
-    /// Воспроизведение — встроенный плеер сайта (iframe).
+    /// Воспроизведение — нативный HLS в нашем плеере; встроенный iframe
+    /// используется только для отдельных серий, где HLS нет.
     /// </summary>
     public sealed class DreamersCastProvider : IAnimeProvider
     {
@@ -663,9 +664,11 @@ namespace AnimeAgg.Core.Providers
                 _episodes[detailUrl] = episodes;
             }
 
-            var first = episodes.FirstOrDefault();
-            var native = first != null && !string.IsNullOrEmpty(first.HlsUrl);
-            var embed = first != null ? first.Embed : null;
+            var native = episodes.Any(e => !string.IsNullOrEmpty(e.HlsUrl));
+            var embed = episodes
+                .Where(e => !string.IsNullOrEmpty(e.Embed))
+                .Select(e => e.Embed)
+                .FirstOrDefault();
 
             if (!native && string.IsNullOrEmpty(embed))
             {
@@ -678,7 +681,7 @@ namespace AnimeAgg.Core.Providers
                 SourceId = Id,
                 SiteUrl = detailUrl,
                 Title = release.Title,
-                // EmbedUrl заполняем только если нативного HLS у релиза нет.
+                // EmbedUrl заполняем только если нативного HLS нет ни у одной серии.
                 EmbedUrl = native ? null : embed
             };
         }

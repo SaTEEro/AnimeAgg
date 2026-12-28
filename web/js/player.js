@@ -24,11 +24,16 @@
     const STORAGE_PROGRESS = 'animeagg.progress:';
     const STORAGE_RESUME = 'animeagg.resume.v1:';
 
-    let options = { onBack: function () {}, onSourceChange: function () {} };
+    let options = {
+        onBack: function () {},
+        onSourceChange: function () {},
+        onSeasonSwitch: function () {}
+    };
     let el = null;
     let info = null;
     let request = null;
     let qualities = [];
+    let externalSeasons = [];
     let currentVkId = null;
     let currentVoice = '';
     let titleVoice = '';
@@ -44,7 +49,6 @@
     let currentQuality = null;
     let pendingAutoplay = true;
     let cacheId = '';
-    let lastRemoteUrl = '';
     let playingLocal = false;
     let prefetchWaiter = null;
     let previewVideo = null;
@@ -676,20 +680,80 @@
         el.epBadge.hidden = false;
     }
 
+    function seasonNumberFromTitle(title) {
+        const raw = String(title || '');
+        const text = raw.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/gi, ' ').trim();
+        if (!text) {
+            return 0;
+        }
+
+        let match = text.match(/(\d{1,2})\s*(?:nd|rd|th|st)?\s*season\b/);
+        if (match) {
+            return Number(match[1]);
+        }
+
+        match = text.match(/(\d{1,2})\s*(?:й|я)?\s*сезон/);
+        if (match) {
+            return Number(match[1]);
+        }
+
+        match = text.match(/(?:^|\s)(\d{1,2})$/);
+        if (match) {
+            const number = Number(match[1]);
+            if (number >= 1 && number <= 20) {
+                return number;
+            }
+        }
+
+        match = raw.match(/\b(II|III|IV|V|VI|VII|VIII|IX|X)\s*$/i);
+        if (match) {
+            const romans = { ii: 2, iii: 3, iv: 4, v: 5, vi: 6, vii: 7, viii: 8, ix: 9, x: 10 };
+            return romans[match[1].toLowerCase()] || 0;
+        }
+
+        return 0;
+    }
+
+    function localSeasonOptions() {
+        const seasons = info && info.seasons ? info.seasons : [];
+        const titleNumber = seasonNumberFromTitle(info ? info.title : '');
+
+        if (seasons.length === 1) {
+            const number = titleNumber || Number(seasons[0].season) || 1;
+            return [{
+                value: seasons[0].season,
+                label: 'Сезон ' + number,
+                sortSeason: number
+            }];
+        }
+
+        return seasons.map((season) => ({
+            value: season.season,
+            label: season.label || ('Сезон ' + season.season),
+            sortSeason: Number(season.season) || 0
+        }));
+    }
+
     function renderSeasons() {
-        if (!info || !info.seasons || info.seasons.length === 0) {
+        if (!info) {
+            return;
+        }
+
+        const local = localSeasonOptions();
+        const external = externalSeasons.map((season) => ({
+            value: 'ext:' + season.sourceId + '|' + season.url,
+            label: season.label,
+            sortSeason: Number(season.season) || 0
+        }));
+
+        const all = local.concat(external).sort((a, b) => a.sortSeason - b.sortSeason);
+        if (all.length === 0) {
             el.seasonSelect.disabled = true;
             return;
         }
 
-        el.seasonSelect.disabled = info.seasons.length < 2;
-        fillSelect(
-            el.seasonSelect,
-            info.seasons.map((season) => ({ value: season.season, label: season.label })),
-            currentSeason,
-            'label',
-            'value'
-        );
+        fillSelect(el.seasonSelect, all, currentSeason, 'label', 'value');
+        el.seasonSelect.disabled = all.length <= 1;
     }
 
     function renderEpisodes() {
@@ -803,16 +867,6 @@
         return Number(resume.t) > 0 ? { t: Number(resume.t) } : null;
     }
 
-    function dropCurrentMedia() {
-        if (cacheId) {
-            Bridge.send('media.drop', { id: cacheId });
-        }
-
-        cacheId = '';
-        lastRemoteUrl = '';
-        updateCacheBadge(null);
-    }
-
     function updateCacheBadge(percent, total, done, downloaded) {
         if (!el || !el.cacheBadge) {
             return;
@@ -836,6 +890,23 @@
         }
     }
 
+    // Идентификатор тайтла для очистки кэша при закрытии его вкладки.
+    function cacheOwner() {
+        if (request && request.item && request.item.id) {
+            return String(request.item.id);
+        }
+
+        if (request && request.detailUrl) {
+            return String(request.detailUrl);
+        }
+
+        if (info && info.siteUrl) {
+            return String(info.siteUrl);
+        }
+
+        return '';
+    }
+
     // Идентификатор кэша для конкретного качества. Должен совпадать
     // с тем, что использует загрузчик, иначе локальная копия не найдётся.
     function cacheIdFor(quality) {
@@ -856,20 +927,20 @@
         }
 
         var key = cacheIdFor(quality);
+        var owner = cacheOwner();
         cacheId = key.id;
-        lastRemoteUrl = quality.url;
 
         updateCacheBadge(0, 0, false);
 
         if (!waitForLocal) {
-            Bridge.send('media.prefetch', { id: key.id, url: quality.url, level: key.level });
+            Bridge.send('media.prefetch', { id: key.id, url: quality.url, level: key.level, owner: owner });
             return Promise.resolve('');
         }
 
         var id = key.id;
         return new Promise(function (resolve) {
             prefetchWaiter = { id: id, resolve: resolve };
-            Bridge.send('media.prefetch', { id: id, url: quality.url, level: key.level });
+            Bridge.send('media.prefetch', { id: id, url: quality.url, level: key.level, owner: owner });
             setTimeout(function () {
                 if (prefetchWaiter && prefetchWaiter.id === id) {
                     prefetchWaiter = null;
@@ -904,6 +975,7 @@
             cacheLookup = { request: request, candidates: candidates, resolve: resolve };
             Bridge.send('media.lookup', {
                 request: request,
+                owner: cacheOwner(),
                 items: candidates.map(function (entry) {
                     return { id: entry.id, level: entry.level };
                 })
@@ -1316,8 +1388,23 @@
         });
 
         el.seasonSelect.addEventListener('change', () => {
+            const value = el.seasonSelect.value;
+            if (value.indexOf('ext:') === 0) {
+                const entry = externalSeasons.find((season) =>
+                    ('ext:' + season.sourceId + '|' + season.url) === value);
+
+                if (entry && typeof options.onSeasonSwitch === 'function') {
+                    saveProgress(true);
+                    options.onSeasonSwitch(entry.sourceId, entry.url);
+                } else {
+                    el.seasonSelect.value = String(currentSeason);
+                }
+
+                return;
+            }
+
             saveProgress(true);
-            currentSeason = Number(el.seasonSelect.value);
+            currentSeason = Number(value);
             const episodes = info.episodes.filter((episode) => episode.season === currentSeason);
             currentEpisode = episodes.length > 0 ? episodes[0].episode : 1;
             renderEpisodes();
@@ -1517,15 +1604,27 @@
         setFullscreen(!document.body.classList.contains('is-fullscreen'));
     }
 
-    function setFullscreen(on) {
-        document.body.classList.toggle('is-fullscreen', on);
+    // Обновляет только оформление (без команды окну): используется и при
+    // выходе из полноэкранного режима по Alt+Tab со стороны приложения.
+    function applyFullscreenUi(on) {
+        if (!el) {
+            return;
+        }
+
+        document.body.classList.toggle('is-fullscreen', !!on);
         if (!on) {
             document.body.classList.remove('is-idle');
         } else {
             showControls();
         }
 
-        el.fsBtn.setAttribute('aria-label', on ? 'Выйти из полноэкранного режима' : 'Во весь экран');
+        if (el && el.fsBtn) {
+            el.fsBtn.setAttribute('aria-label', on ? 'Выйти из полноэкранного режима' : 'Во весь экран');
+        }
+    }
+
+    function setFullscreen(on) {
+        applyFullscreenUi(on);
         Bridge.send('window.fullscreen', { on: on });
     }
 
@@ -1971,6 +2070,7 @@
             }
 
             info = message;
+            externalSeasons = [];
             destroyPreview();
             rememberResumeSource();
             el.title.textContent = info.title || 'Без названия';
@@ -2146,7 +2246,6 @@
 
                     currentQuality = best.quality;
                     cacheId = best.id;
-                    lastRemoteUrl = best.quality.url;
                     selectQualityOption(best.height);
                     updateCacheBadge(100, 0, true);
                     playUrl(best.url, pendingTime > 0);
@@ -2295,6 +2394,21 @@
             }
         },
 
+        syncFullscreen(on) {
+            applyFullscreenUi(on);
+        },
+
+        setExternalSeasons(list) {
+            externalSeasons = Array.isArray(list) ? list.slice() : [];
+            if (info) {
+                renderSeasons();
+            }
+        },
+
+        seasonNumber(title) {
+            return seasonNumberFromTitle(title);
+        },
+
         reset() {
             if (document.body.classList.contains('is-fullscreen')) {
                 setFullscreen(false);
@@ -2302,6 +2416,7 @@
 
             destroyHls();
             destroyPreview();
+            externalSeasons = [];
             playingLocal = false;
             cacheId = '';
             updateCacheBadge(null);
