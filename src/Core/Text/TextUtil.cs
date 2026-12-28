@@ -143,6 +143,50 @@ namespace AnimeAgg.Core.Text
             return Similarity(a, b) >= threshold;
         }
 
+        /// <summary>
+        /// Проверяет, что fullTitle — это baseTitle с уточняющим подзаголовком
+        /// (через двоеточие, тире, запятую или скобку). Нужно для длинных
+        /// названий, где один источник добавляет подзаголовок, а другой нет.
+        /// </summary>
+        public static bool IsSubtitleExtension(string baseTitle, string fullTitle)
+        {
+            if (string.IsNullOrWhiteSpace(baseTitle) || string.IsNullOrWhiteSpace(fullTitle))
+            {
+                return false;
+            }
+
+            var baseText = baseTitle.Trim().TrimEnd(':', '-', '—', '–', ',', '.', '|', '/', '\\');
+            var fullText = fullTitle.Trim();
+
+            // Для коротких названий суффикс после двоеточия чаще означает
+            // отдельный фильм/спин-офф, поэтому правило применяем только к длинным.
+            if (baseText.Length < 20 || fullText.Length <= baseText.Length)
+            {
+                return false;
+            }
+
+            if (!fullText.StartsWith(baseText, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var index = baseText.Length;
+            while (index < fullText.Length && char.IsWhiteSpace(fullText[index]))
+            {
+                index++;
+            }
+
+            if (index >= fullText.Length)
+            {
+                return false;
+            }
+
+            var separator = fullText[index];
+            return separator == ':' || separator == '-' || separator == '—' || separator == '–' ||
+                   separator == ',' || separator == '|' || separator == '/' || separator == '\\' ||
+                   separator == '(' || separator == '[' || separator == '.';
+        }
+
         /// <summary>Числовая метка названия (номера сезонов/частей), отсортированная.</summary>
         public static string NumericKey(string normalizedTitle)
         {

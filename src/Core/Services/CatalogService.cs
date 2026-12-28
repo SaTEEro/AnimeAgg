@@ -43,7 +43,7 @@ namespace AnimeAgg.Core.Services
     /// </summary>
     public sealed class CatalogService
     {
-        private const int CacheVersion = 10;
+        private const int CacheVersion = 11;
         private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(3);
 
         private readonly IReadOnlyList<IAnimeProvider> _providers;
@@ -705,16 +705,24 @@ namespace AnimeAgg.Core.Services
                     continue;
                 }
 
-                var max = Math.Max(candidateTitle.Length, normalizedTitle.Length);
-                if (Math.Abs(candidateTitle.Length - normalizedTitle.Length) > max * 0.5)
-                {
-                    continue;
-                }
-
                 if (!string.Equals(
                         TextUtil.NumericKey(candidateTitle),
                         TextUtil.NumericKey(normalizedTitle),
                         StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // «Название» и «Название: подзаголовок» из разных источников —
+                // это один тайтл, даже если подзаголовок длинный.
+                if (TextUtil.IsSubtitleExtension(candidate.Title, entry.Title) ||
+                    TextUtil.IsSubtitleExtension(entry.Title, candidate.Title))
+                {
+                    return candidate;
+                }
+
+                var max = Math.Max(candidateTitle.Length, normalizedTitle.Length);
+                if (Math.Abs(candidateTitle.Length - normalizedTitle.Length) > max * 0.5)
                 {
                     continue;
                 }
