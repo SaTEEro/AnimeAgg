@@ -316,6 +316,162 @@ namespace AnimeAgg.Core.Services
             });
         }
 
+        /// <summary>
+        /// Оставляет на диске только кэш указанных тайтлов, остальное удаляет.
+        /// Пустой список очищает весь кэш. Используется при выходе из приложения.
+        /// </summary>
+        public void KeepOnly(IEnumerable<string> owners, bool waitForCompletion = false)
+        {
+            var allowed = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var owner in owners ?? Enumerable.Empty<string>())
+            {
+                var value = (owner ?? string.Empty).Trim();
+                if (value.Length > 0)
+                {
+                    allowed.Add(value);
+                }
+            }
+
+            List<string> keepIds;
+            List<CancellationTokenSource> sources;
+
+            lock (_sync)
+            {
+                keepIds = _owners
+                    .Where(pair => allowed.Contains(pair.Value))
+                    .Select(pair => pair.Key)
+                    .ToList();
+
+                var keepSet = new HashSet<string>(keepIds, StringComparer.Ordinal);
+                foreach (var id in _owners.Keys.Where(id => !keepSet.Contains(id)).ToList())
+                {
+                    _owners.Remove(id);
+                }
+
+                _ready.Clear();
+                sources = new List<CancellationTokenSource>(_downloads.Values);
+            }
+
+            SaveOwners();
+
+            foreach (var cts in sources)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch
+                {
+                    // ignorable
+                }
+            }
+
+            if (waitForCompletion)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                while (DateTime.UtcNow < deadline)
+                {
+                    lock (_sync)
+                    {
+                        if (_downloads.Count == 0)
+                        {
+                            break;
+                        }
+                    }
+
+                    Thread.Sleep(80);
+                }
+            }
+
+            lock (_sync)
+            {
+                _downloads.Clear();
+            }
+
+            foreach (var cts in sources)
+            {
+                try
+                {
+                    cts.Dispose();
+                }
+                catch
+                {
+                    // ignorable
+                }
+            }
+
+            var keepHashes = new HashSet<string>(
+                keepIds.Select(Hash),
+                StringComparer.OrdinalIgnoreCase);
+
+            CleanupExcept(keepHashes, waitForCompletion ? 8 : 3);
+        }
+
+        /// <summary>
+        /// Удаляет файлы кэша, кроме хэшей из keepHashes. Повторяет попытки,
+        /// потому что WebView2 может ещё держать открытый файл.
+        /// </summary>
+        private void CleanupExcept(HashSet<string> keepHashes, int attempts)
+        {
+            try
+            {
+                var files = new List<string>();
+                var directories = new List<string>();
+
+                foreach (var file in System.IO.Directory.GetFiles(Directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    var name = Path.GetFileName(file);
+                    if (string.Equals(name, "owners.tsv", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var stem = name.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+                        ? name.Substring(0, name.Length - 4)
+                        : name;
+
+                    if (!keepHashes.Contains(stem))
+                    {
+                        files.Add(file);
+                    }
+                }
+
+                foreach (var sub in System.IO.Directory.GetDirectories(Directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (!keepHashes.Contains(Path.GetFileName(sub)))
+                    {
+                        directories.Add(sub);
+                    }
+                }
+
+                for (var attempt = 0; attempt < attempts; attempt++)
+                {
+                    foreach (var file in files)
+                    {
+                        Delete(file);
+                    }
+
+                    foreach (var dir in directories)
+                    {
+                        DeleteDirectory(dir);
+                    }
+
+                    var left = files.Any(File.Exists) || directories.Any(System.IO.Directory.Exists);
+                    if (!left || attempt + 1 >= attempts)
+                    {
+                        break;
+                    }
+
+                    Thread.Sleep(250);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine("[media] keep only: " + ex.Message);
+            }
+        }
+
         /// <summary>Полная очистка кэша (смена качества/озвучки или выход).</summary>
         public void ClearAll(bool waitForCompletion = false)
         {

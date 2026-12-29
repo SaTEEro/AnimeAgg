@@ -3387,6 +3387,8 @@
         } catch (error) {
             /* noop */
         }
+
+        reportOpenTitles();
     }
 
     function restoreTabs() {
@@ -3478,6 +3480,51 @@
         activateTab(tab.id);
     }
 
+    function openSeasonInCurrentTab(sourceId, url) {
+        const tab = activeTab();
+        if (!tab || tab.kind !== 'title') {
+            showPlayer(sourceId, url);
+            return;
+        }
+
+        const oldOwner = (tab.request && tab.request.item && tab.request.item.id) ||
+            (tab.request && tab.request.detailUrl) ||
+            '';
+
+        const item = findItem(url);
+        const sourceName = (state.sources.find((entry) => entry.id === sourceId) || {}).name || sourceId;
+        const sources = item && item.sources && item.sources.length > 0
+            ? item.sources
+            : [{ sourceId: sourceId, sourceName: sourceName, url: url }];
+        const newOwner = (item && item.id) || url || '';
+
+        // Старый сезон больше не нужен этой вкладке — освобождаем его кэш.
+        if (oldOwner && oldOwner !== newOwner) {
+            if (window.PlayerView && typeof window.PlayerView.pause === 'function') {
+                window.PlayerView.pause();
+            }
+
+            Bridge.send('media.clearTitle', { owner: oldOwner });
+        }
+
+        tab.request = { item: item, sourceId: sourceId, detailUrl: url, sources: sources };
+        tab.title = item ? item.title : 'Загрузка…';
+        playerRequest = null;
+
+        // Не даём старой загрузке сезонов применить данные к новой карточке.
+        seasonLinkToken += 1;
+        state.playerTitle = '';
+
+        // Обновляем адрес без нового перехода и без создания вкладки.
+        try {
+            history.replaceState(null, '', watchHash(sourceId, url));
+        } catch (error) {
+            /* noop */
+        }
+
+        activateTab(tab.id);
+    }
+
     function activeTab() {
         return state.tabs.find((tab) => tab.id === state.activeTabId) || state.tabs[0];
     }
@@ -3511,6 +3558,31 @@
                     : '<span class="wtab__close" data-close="' + escapeHtml(tab.id) + '" title="Закрыть вкладку">×</span>') +
                 '</button>';
         }).join('');
+    }
+
+    function tabCacheOwner(tab) {
+        if (!tab || tab.kind !== 'title' || !tab.request) {
+            return '';
+        }
+
+        return (tab.request.item && tab.request.item.id) ||
+            tab.request.detailUrl ||
+            '';
+    }
+
+    function reportOpenTitles() {
+        const owners = [];
+        const seen = new Set();
+
+        state.tabs.forEach((tab) => {
+            const owner = tabCacheOwner(tab);
+            if (owner && !seen.has(owner)) {
+                seen.add(owner);
+                owners.push({ owner: owner });
+            }
+        });
+
+        Bridge.send('app.openTitles', { owners: owners });
     }
 
     function activateTab(id) {
@@ -4378,6 +4450,7 @@
             const restoredActive = restoreTabs();
             renderWindowTabs();
             renderTabs();
+            reportOpenTitles();
             const hasWatchRoute = location.hash.indexOf('#/watch') === 0;
             applyRoute();
 
@@ -4751,7 +4824,7 @@
                 navigate(watchHash(sourceId, url));
             },
             onSeasonSwitch: (sourceId, url) => {
-                navigate(watchHash(sourceId, url));
+                openSeasonInCurrentTab(sourceId, url);
             },
             onSourceReady: (sourceId, url) => rememberGoodSource(sourceId, url),
             onSourceFailed: (sourceId, message) => handleSourceFailed(sourceId, message),

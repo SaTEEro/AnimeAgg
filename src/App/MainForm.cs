@@ -59,6 +59,7 @@ namespace AnimeAgg.App
         private Rectangle _restoreBounds;
         private FormWindowState _restoreState = FormWindowState.Normal;
         private string _pendingLinkToken;
+        private HashSet<string> _openOwners = new HashSet<string>(StringComparer.Ordinal);
 
         /// <summary>Режим диагностики: сохранить снимок интерфейса в файл и закрыться.</summary>
         public string CapturePath { get; set; }
@@ -174,6 +175,7 @@ namespace AnimeAgg.App
             {
                 _catalog.Cancel();
                 _media.CancelAll(true);
+                _media.KeepOnly(_openOwners, true);
                 if (_playerCts != null)
                 {
                     _playerCts.Cancel();
@@ -725,6 +727,22 @@ namespace AnimeAgg.App
                     case "app.openExternal":
                         OpenExternal(JsonUtil.GetString(message, "url"));
                         break;
+
+                    case "app.openTitles":
+                    {
+                        var owners = new HashSet<string>(StringComparer.Ordinal);
+                        foreach (var item in JsonUtil.GetList(message, "owners"))
+                        {
+                            var owner = JsonUtil.GetString(item, "owner").Trim();
+                            if (owner.Length > 0)
+                            {
+                                owners.Add(owner);
+                            }
+                        }
+
+                        _openOwners = owners;
+                        break;
+                    }
 
                     case "app.copy":
                     {
