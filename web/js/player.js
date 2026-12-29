@@ -34,6 +34,7 @@
     let request = null;
     let qualities = [];
     let externalSeasons = [];
+    let sharedResume = null;
     let currentVkId = null;
     let currentVoice = '';
     let titleVoice = '';
@@ -1216,6 +1217,33 @@
         Bridge.send('toast', { kind: 'ok', message: message });
     }
 
+    function copyShareLink() {
+        if (!info || !window.AppShare) {
+            return;
+        }
+
+        const sourceId = (request && request.sourceId) || info.sourceId || '';
+        const detailUrl = (request && request.detailUrl) || info.siteUrl || '';
+        const selectedVoice = el.voiceSelect && el.voiceSelect.options[el.voiceSelect.selectedIndex]
+            ? el.voiceSelect.options[el.voiceSelect.selectedIndex].textContent
+            : '';
+        const voice = currentVoice || selectedVoice || '';
+
+        const link = window.AppShare.encode({
+            sourceId: sourceId,
+            detailUrl: detailUrl,
+            voice: voice,
+            season: currentSeason,
+            episode: currentEpisode
+        });
+
+        if (!link) {
+            return;
+        }
+
+        Bridge.send('app.copy', { text: link });
+    }
+
     function goToEpisode(index) {
         if (!info || index < 0 || index >= info.episodes.length) {
             return;
@@ -1928,6 +1956,7 @@
                 title: document.getElementById('playerTitle'),
                 sub: document.getElementById('playerSub'),
                 siteLink: document.getElementById('siteLink'),
+                shareBtn: document.getElementById('shareBtn'),
                 backBtn: document.getElementById('backBtn'),
                 bmBtn: document.getElementById('bmBtn'),
                 cacheBadge: document.getElementById('cacheBadge'),
@@ -1998,6 +2027,8 @@
                     Bridge.send('app.openExternal', { url: info.siteUrl });
                 }
             });
+
+            el.shareBtn.addEventListener('click', copyShareLink);
         },
 
         open(nextRequest) {
@@ -2172,7 +2203,19 @@
             notifyReady();
 
             // Возвращаемся на серию и момент, где пользователь остановился.
-            const resume = loadTitleResume();
+            // Для ссылки «Поделиться» приоритет — переданные серия и озвучка.
+            let shared = null;
+            if (sharedResume) {
+                if (!sharedResume.sourceId || sharedResume.sourceId === message.sourceId) {
+                    shared = sharedResume;
+                }
+
+                sharedResume = null;
+            }
+
+            const resume = shared
+                ? { s: shared.season, e: shared.episode, vn: shared.voice }
+                : loadTitleResume();
             let target = info.episodes[0];
             if (resume) {
                 const found = info.episodes.find((episode) =>
@@ -2405,6 +2448,18 @@
             }
         },
 
+        setSharedResume(data) {
+            sharedResume = data && data.detailUrl
+                ? {
+                    sourceId: String(data.sourceId || ''),
+                    detailUrl: String(data.detailUrl || ''),
+                    voice: String(data.voice || ''),
+                    season: Number(data.season) || 1,
+                    episode: Number(data.episode) || 1
+                }
+                : null;
+        },
+
         seasonNumber(title) {
             return seasonNumberFromTitle(title);
         },
@@ -2441,4 +2496,100 @@
     };
 
     window.PlayerView = PlayerView;
+
+    window.AppShare = {
+        encode(data) {
+            try {
+                const payload = [
+                    String((data && data.sourceId) || ''),
+                    String((data && data.detailUrl) || '').replace(/^https?:\/\//i, ''),
+                    String((data && data.voice) || ''),
+                    Number(data && data.season) || 1,
+                    Number(data && data.episode) || 1
+                ];
+
+                const bytes = new TextEncoder().encode(JSON.stringify(payload));
+                let binary = '';
+                bytes.forEach((byte) => {
+                    binary += String.fromCharCode(byte);
+                });
+
+                return 'animeagg://open/' + btoa(binary)
+                    .replace(/\+/g, '-')
+                    .replace(/\//g, '_')
+                    .replace(/=+$/, '');
+            } catch (error) {
+                return '';
+            }
+        },
+
+        decode(text) {
+            try {
+                const raw = String(text || '').trim();
+                let token = raw;
+
+                const protocol = raw.match(/^animeagg:\/\/(?:open\/)?(.+)$/i);
+                if (protocol) {
+                    token = protocol[1];
+                }
+
+                token = token.replace(/^agg:/i, '').replace(/\/+$/, '');
+                if (!/^[A-Za-z0-9_-]+$/.test(token)) {
+                    return null;
+                }
+
+                let base64 = token.replace(/-/g, '+').replace(/_/g, '/');
+                while (base64.length % 4 !== 0) {
+                    base64 += '=';
+                }
+
+                const binary = atob(base64);
+                const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+                const data = JSON.parse(new TextDecoder().decode(bytes));
+
+                if (!Array.isArray(data) || data.length < 3) {
+                    return null;
+                }
+
+                const sourceId = String(data[0] || '');
+                let detailUrl = String(data[1] || '');
+                if (!/^https?:\/\//i.test(detailUrl)) {
+                    detailUrl = detailUrl.indexOf('//') === 0 ? 'https:' + detailUrl : 'https://' + detailUrl;
+                }
+
+                if (!sourceId || !detailUrl) {
+                    return null;
+                }
+
+                const hosts = {
+                    animego: /^(?:www\.)?animego\.me$/i,
+                    aniliberty: /^(?:www\.)?aniliberty\.(?:top|club|org)$/i,
+                    animevost: /^(?:(?:www\.)?animevost\.(?:su|org|lol|tv)|v\d+\.vost\.pw)$/i,
+                    dreamerscast: /^(?:www\.)?dreamerscast\.com$/i
+                };
+
+                let parsed;
+                try {
+                    parsed = new URL(detailUrl);
+                } catch (error) {
+                    return null;
+                }
+
+                const allowed = hosts[sourceId];
+                if (!allowed || !/^https?:$/.test(parsed.protocol) || !allowed.test(parsed.hostname)) {
+                    return null;
+                }
+
+                return {
+                    sourceId: sourceId,
+                    detailUrl: detailUrl,
+                    voice: String(data[2] || ''),
+                    season: Number(data[3]) || 1,
+                    episode: Number(data[4]) || 1
+                };
+            } catch (error) {
+                return null;
+            }
+        }
+    };
 })();

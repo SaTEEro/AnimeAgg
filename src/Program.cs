@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Windows.Forms;
 using AnimeAgg.App;
 
@@ -6,6 +7,8 @@ namespace AnimeAgg
 {
     internal static class Program
     {
+        private static Mutex _instanceMutex;
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -37,6 +40,31 @@ namespace AnimeAgg
                 return;
             }
 
+            // Клик по ссылке animeagg://open/... при уже запущенном приложении:
+            // передаём токен открытому окну и выходим.
+            var linkToken = ShareLink.FindToken(args);
+            if (!string.IsNullOrEmpty(linkToken))
+            {
+                if (!SingleInstance.TryAcquire(out var linkMutex))
+                {
+                    SingleInstance.Send("link:" + linkToken);
+                    return;
+                }
+
+                _instanceMutex = linkMutex;
+                Application.Run(new MainForm { StartHash = ShareLink.Hash(linkToken) });
+                return;
+            }
+
+            // Обычный запуск: второй экземпляр просто показывает открытое окно,
+            // чтобы входящие ссылки всегда попадали в него.
+            if (!SingleInstance.TryAcquire(out var instanceMutex))
+            {
+                SingleInstance.Send("show");
+                return;
+            }
+
+            _instanceMutex = instanceMutex;
             Application.Run(new MainForm());
         }
     }

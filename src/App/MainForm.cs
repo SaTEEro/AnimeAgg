@@ -58,6 +58,7 @@ namespace AnimeAgg.App
         private bool _isFullscreen;
         private Rectangle _restoreBounds;
         private FormWindowState _restoreState = FormWindowState.Normal;
+        private string _pendingLinkToken;
 
         /// <summary>Режим диагностики: сохранить снимок интерфейса в файл и закрыться.</summary>
         public string CapturePath { get; set; }
@@ -217,6 +218,12 @@ namespace AnimeAgg.App
 
         private async void OnFormLoad(object sender, EventArgs e)
         {
+            if (string.IsNullOrWhiteSpace(CapturePath))
+            {
+                ProtocolRegistration.Register(ShareLink.Scheme);
+                SingleInstance.StartServer(OnInstanceMessage);
+            }
+
             try
             {
                 var userData = Path.Combine(
@@ -586,6 +593,13 @@ namespace AnimeAgg.App
                         _webReady = true;
                         SendConfig();
                         SendWindowState();
+                        if (!string.IsNullOrEmpty(_pendingLinkToken))
+                        {
+                            var pending = _pendingLinkToken;
+                            _pendingLinkToken = null;
+                            SendAppLink(pending);
+                        }
+
                         NotifyUpdateErrorIfAny();
                         _ = SendChangelogAsync();
                         _ = CheckUpdatesAsync(false);
@@ -711,6 +725,27 @@ namespace AnimeAgg.App
                     case "app.openExternal":
                         OpenExternal(JsonUtil.GetString(message, "url"));
                         break;
+
+                    case "app.copy":
+                    {
+                        var text = JsonUtil.GetString(message, "text");
+                        if (string.IsNullOrEmpty(text))
+                        {
+                            break;
+                        }
+
+                        try
+                        {
+                            Clipboard.SetText(text);
+                            SendToast("ok", "Ссылка скопирована");
+                        }
+                        catch (Exception ex)
+                        {
+                            SendToast("error", "Не удалось скопировать: " + ex.Message);
+                        }
+
+                        break;
+                    }
 
                     case "app.log":
                         Debug.WriteLine("[js] " + JsonUtil.GetString(message, "message"));
@@ -1229,6 +1264,76 @@ namespace AnimeAgg.App
                 { "type", "toast" },
                 { "kind", kind },
                 { "message", message }
+            });
+        }
+
+        private void OnInstanceMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+            {
+                return;
+            }
+
+            try
+            {
+                BeginInvoke(new Action<string>(HandleInstanceMessage), message);
+            }
+            catch (InvalidOperationException)
+            {
+                // окно уже закрывается
+            }
+        }
+
+        private void HandleInstanceMessage(string message)
+        {
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (message.StartsWith("link:", StringComparison.Ordinal))
+            {
+                var token = ShareLink.NormalizeToken(message.Substring(5));
+                if (string.IsNullOrEmpty(token))
+                {
+                    return;
+                }
+
+                ShowWindow();
+
+                if (_webReady)
+                {
+                    SendAppLink(token);
+                }
+                else
+                {
+                    _pendingLinkToken = token;
+                }
+
+                return;
+            }
+
+            ShowWindow();
+        }
+
+        private void ShowWindow()
+        {
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+
+            Show();
+            Activate();
+            BringToFront();
+        }
+
+        private void SendAppLink(string token)
+        {
+            Send(new Dictionary<string, object>
+            {
+                { "type", "app.link" },
+                { "token", token }
             });
         }
 

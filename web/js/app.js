@@ -3324,6 +3324,12 @@
         const hash = location.hash || '#/';
         const queryIndex = hash.indexOf('?');
 
+        if (hash.indexOf('#/open/') === 0) {
+            if (openSharedLink(hash.slice('#/open/'.length))) {
+                return;
+            }
+        }
+
         if (hash.indexOf('#/watch') === 0 && queryIndex >= 0) {
             const params = new URLSearchParams(hash.slice(queryIndex + 1));
             const sourceId = params.get('src') || 'animevost';
@@ -3866,6 +3872,10 @@
     }
 
     function runSearch(query) {
+        if (openSharedLink(query)) {
+            return;
+        }
+
         if (state.activeTabId !== 'home') {
             activateTab('home');
         }
@@ -3915,6 +3925,31 @@
                 }
             });
         }
+    }
+
+    function openSharedTitle(shared) {
+        clearTimeout(searchTimer);
+        clearSearchInput();
+
+        if (window.PlayerView && typeof window.PlayerView.setSharedResume === 'function') {
+            window.PlayerView.setSharedResume(shared);
+        }
+
+        // Если карточка уже открыта, принудительно перечитываем её,
+        // чтобы применить озвучку и серию из ссылки.
+        playerRequest = null;
+        navigate(watchHash(shared.sourceId, shared.detailUrl));
+        toast('ok', 'Открываем тайтл из ссылки');
+    }
+
+    function openSharedLink(text) {
+        const shared = window.AppShare ? window.AppShare.decode(text) : null;
+        if (!shared) {
+            return false;
+        }
+
+        openSharedTitle(shared);
+        return true;
     }
 
     function ensureActiveSectionLoaded() {
@@ -4176,6 +4211,15 @@
                 if (!ensureActiveSectionLoaded()) {
                     renderGrid();
                     updateMeta();
+                }
+            }
+
+            if (event.key === 'Enter') {
+                const query = el.search.value.trim();
+                if (query.length >= 2) {
+                    event.preventDefault();
+                    clearTimeout(searchTimer);
+                    runSearch(query);
                 }
             }
         });
@@ -4534,6 +4578,12 @@
 
         Bridge.on('toast', (message) => toast(message.kind, message.message));
 
+        Bridge.on('app.link', (message) => {
+            const link = message.token || message.url || '';
+            if (!openSharedLink(link)) {
+                toast('error', 'Ссылка не распознана');
+            }
+        });
         Bridge.on('player.info', (message) => {
             state.playerTitle = message.title || '';
             const tab = activeTab();
@@ -4570,6 +4620,7 @@
 
     window.AppShiki = Shiki;
     Shiki.infoHtml = cardShikiMarkup;
+    window.AppOpenLink = openSharedLink;
 
     window.AppBookmarks = {
         has(id) {

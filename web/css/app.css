@@ -1785,6 +1785,24 @@ body.is-fullscreen .embed-frame {
     fill: currentColor;
 }
 
+.btn--square {
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    justify-content: center;
+    flex: 0 0 auto;
+}
+
+.btn--square svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
 /* ----------------------------- Плеер ----------------------------- */
 
 .player {
