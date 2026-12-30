@@ -14,7 +14,13 @@
    - DataChannel дополнительно проверяет HMAC-ключ в обе стороны;
    - принимаются только сообщения приложения и известные действия;
    - проверяются размеры, частота, номера серий и URL источников.
-   ========================================================= */
+   Схема:
+   - звезда: хост держит отдельное P2P-соединение с каждым гостем;
+   - в комнате до 8 человек (хост + 7 гостей);
+   - команды гостей проходят через хоста и рассылаются остальным;
+   - если хост отключился, гости выбирают нового хоста из общего списка,
+     а старый хост может вернуться по той же ссылке как гость.
+    ========================================================= */
 
 (function () {
     'use strict';
@@ -39,24 +45,33 @@
     let role = '';
     let roomId = '';
     let hostId = '';
-    let guestId = '';
     let myId = '';
+    let leaderId = '';
     let roomSecret = '';
     let signalKey = null;
     let topic = '';
-    let peer = null;
-    let peersAuthed = false;
-    let guestAuthed = false;
+    let peers = new Map();
+    let lastOffers = new Map();
+    let roster = new Set();
     let active = false;
+    let recovering = false;
+    let recoveryCandidates = [];
+    let recoveryIndex = 0;
+    let recoveryTimer = 0;
+    let hostWatch = 0;
+    let lastHostSeen = 0;
     let link = '';
     let heartbeat = 0;
     let joinTimer = 0;
     let connectTimer = 0;
-    let lastOffer = null;
     let seen = new Set();
     let ui = null;
     let applyingRemote = false;
     let applyingRemoteTimer = 0;
+
+    // Хост + до 7 гостей. Больше P2P-соединений на публичном брокере
+    // и слабых машинах начинает мешать стабильности.
+    const MAX_GUESTS = 7;
 
     function $(id) {
         return document.getElementById(id);
@@ -336,13 +351,71 @@
         }
     }
 
+    function authedPeers() {
+        return Array.from(peers.values()).filter((entry) =>
+            entry && entry.connected && entry._authed);
+    }
+
+    function peerCount() {
+        return authedPeers().length;
+    }
+
+    function sendToPeer(entry, message) {
+        if (!entry || !entry.connected) {
+            return;
+        }
+
+        try {
+            entry.send(JSON.stringify(message));
+        } catch (error) {
+            /* noop */
+        }
+    }
+
+    function endPeers(exceptId) {
+        Array.from(peers.entries()).forEach(([id, entry]) => {
+            if (exceptId && id === exceptId) {
+                return;
+            }
+
+            peers.delete(id);
+            try {
+                entry.destroy();
+            } catch (error) {
+                /* noop */
+            }
+        });
+
+        lastOffers.clear();
+    }
+
+    function broadcastRoster() {
+        if (role !== 'host') {
+            return;
+        }
+
+        const ids = Array.from(peers.entries())
+            .filter(([, entry]) => entry && entry._authed && entry.connected)
+            .map(([id]) => id);
+
+        sendData({
+            t: 'roster',
+            app: APP_ID,
+            host: myId,
+            ids: ids,
+            from: myId
+        });
+    }
+
     function updatePeers() {
         if (!active) {
             setBadge('');
             return;
         }
 
-        const count = role === 'host' ? (guestAuthed ? 2 : 1) : 2;
+        const count = role === 'host'
+            ? 1 + authedPeers().length
+            : Math.max(1 + roster.size, 1);
         setBadge('Совместный просмотр · ' + count);
 
         if (ui && ui.leave) {
@@ -350,11 +423,11 @@
         }
 
         if (role === 'host') {
-            setStatus(guestAuthed
-                ? 'В комнате: 2. Изменения синхронизируются.'
-                : 'Комната создана. Отправьте ссылку другу.');
+            setStatus(authedPeers().length > 0
+                ? 'В комнате: ' + count + '. Изменения синхронизируются.'
+                : 'Комната создана. Отправьте ссылку друзьям.');
         } else {
-            setStatus('Подключено к комнате. Изменения синхронизируются.');
+            setStatus('Подключено к комнате. В комнате: ' + count + '.');
         }
     }
 
@@ -576,28 +649,16 @@
         });
     }
 
-    function sendData(message) {
-        if (!peer || !peer.connected || !peer._authed) {
-            return;
-        }
+    function sendData(message, exceptId) {
+        Array.from(peers.entries()).forEach(([id, entry]) => {
+            if (exceptId && id === exceptId) {
+                return;
+            }
 
-        try {
-            peer.send(JSON.stringify(message));
-        } catch (error) {
-            /* noop */
-        }
-    }
-
-    function sendRawData(message) {
-        if (!peer || !peer.connected) {
-            return;
-        }
-
-        try {
-            peer.send(JSON.stringify(message));
-        } catch (error) {
-            /* noop */
-        }
+            if (entry && entry.connected && entry._authed) {
+                sendToPeer(entry, message);
+            }
+        });
     }
 
     function allowMessage(target) {
@@ -659,82 +720,89 @@
         }
     }
 
-    function sendStateToPeer() {
+    function sendStateToPeer(entry) {
         const state = cleanState(playerState());
-        if (!state) {
+        if (!state || !entry) {
             return;
         }
 
-        sendData({ t: 'state', app: APP_ID, s: state, from: myId });
+        sendToPeer(entry, { t: 'state', app: APP_ID, s: state, from: myId });
     }
 
-    async function createGuestPeer() {
+    function createHostPeer(guestId) {
         if (!window.SimplePeer) {
             setStatus('WebRTC-модуль не загружен.');
             return;
         }
 
-        endPeer();
-        guestAuthed = false;
+        const id = String(guestId || '');
+        if (!id) {
+            return;
+        }
 
-        peer = new window.SimplePeer({
+        const existing = peers.get(id);
+        if (existing) {
+            if (!existing.connected && lastOffers.has(id)) {
+                publishSignal(id, lastOffers.get(id)).catch(() => {});
+            }
+
+            return;
+        }
+
+        const entry = new window.SimplePeer({
             initiator: true,
             trickle: false,
             config: ICE
         });
 
-        peer._authed = false;
-        peer._rateAt = 0;
-        peer._rateCount = 0;
+        entry._authed = false;
+        entry._id = id;
+        entry._rateAt = 0;
+        entry._rateCount = 0;
+        peers.set(id, entry);
 
-        peer.on('signal', (signal) => {
-            lastOffer = signal;
-            publishSignal(guestId, signal).catch(() => {});
+        entry.on('signal', (signal) => {
+            lastOffers.set(id, signal);
+            publishSignal(id, signal).catch(() => {});
         });
 
-        peer.on('connect', () => {
-            setStatus('Гость подключён, проверяем ключ…');
+        entry.on('connect', () => {
+            setStatus('Гость подключается, проверяем ключ…');
         });
 
-        peer.on('data', onHostData);
-        peer.on('close', onPeerClosed);
-        peer.on('error', (error) => {
+        entry.on('data', (raw) => onHostData(entry, raw));
+        entry.on('close', () => onHostPeerClosed(id, entry));
+        entry.on('error', (error) => {
             setStatus('Ошибка WebRTC: ' + (error && error.message ? error.message : error));
         });
 
         connectTimer = setTimeout(() => {
-            if (!peer || !peer.connected) {
+            if (entry && !entry.connected && peers.get(id) === entry) {
                 setStatus('Гость не ответил. Ждём повторного подключения…');
             }
-        }, 20000);
+        }, CONNECT_TIMEOUT_MS);
     }
 
-    function onPeerClosed() {
-        if (!role) {
+    function onHostPeerClosed(guestId, entry) {
+        if (role !== 'host') {
             return;
         }
 
-        if (connectTimer) {
-            clearTimeout(connectTimer);
-            connectTimer = 0;
+        if (peers.get(guestId) !== entry) {
+            return;
         }
 
-        peersAuthed = false;
-        guestAuthed = false;
-        peer = null;
-        lastOffer = null;
-
-        if (role === 'guest') {
-            active = false;
-            setBadge('');
-            setStatus('Соединение с комнатой потеряно.');
-        } else {
-            updatePeers();
-            setStatus('Гость отключился. Ждём подключения…');
-        }
+        peers.delete(guestId);
+        lastOffers.delete(guestId);
+        roster.delete(guestId);
+        broadcastRoster();
+        updatePeers();
+        setStatus(peerCount() > 0
+            ? 'Участник отключился. В комнате: ' + (peerCount() + 1) + '.'
+            : 'Все гости отключились. Ждём подключения…');
     }
 
-    function onHostData(raw) {
+    function onHostData(entry, raw) {
         let message;
         try {
             message = JSON.parse(raw.toString());
@@ -744,7 +812,7 @@
 
         if (!validEnvelope(message)) {
             try {
-                peer.destroy();
+                entry.destroy();
             } catch (error) {
                 /* noop */
             }
@@ -752,15 +820,15 @@
             return;
         }
 
-        if (!peer._authed) {
+        if (!entry._authed) {
             if (message.t !== 'auth' || message.app !== APP_ID) {
                 return;
             }
 
             hmac(roomSecret, 'guest|' + String(message.n || '')).then((expected) => {
-                if (!peer || !safeEqual(expected, message.p)) {
+                if (peers.get(entry._id) !== entry || !safeEqual(expected, message.p)) {
                     try {
-                        peer.destroy();
+                        entry.destroy();
                     } catch (error) {
                         /* noop */
                     }
@@ -770,14 +838,13 @@
 
                 const nonce = randomToken(16);
                 return hmac(roomSecret, 'host|' + nonce).then((proof) => {
-                    if (!peer) {
+                    if (peers.get(entry._id) !== entry) {
                         return;
                     }
 
-                    peer._authed = true;
-                    guestAuthed = true;
-                    peersAuthed = true;
-                    sendData({
+                    entry._authed = true;
+                    roster.add(entry._id);
+                    sendToPeer(entry, {
                         t: 'auth-ok',
                         app: APP_ID,
                         n: nonce,
@@ -785,12 +852,13 @@
                         from: myId
                     });
                     updatePeers();
-                    sendStateToPeer();
+                    sendStateToPeer(entry);
+                    broadcastRoster();
                     startHeartbeat();
                 });
             }).catch(() => {
                 try {
-                    peer.destroy();
+                    entry.destroy();
                 } catch (error) {
                     /* noop */
                 }
@@ -799,9 +867,9 @@
             return;
         }
 
-        if (!allowMessage(peer)) {
+        if (!allowMessage(entry)) {
             try {
-                peer.destroy();
+                entry.destroy();
             } catch (error) {
                 /* noop */
             }
@@ -815,8 +883,12 @@
 
         if (message.t === 'control') {
             const control = cleanControl(message.c);
-            if (control && window.PlayerView && window.PlayerView.applyPartyControl) {
-                window.PlayerView.applyPartyControl(control);
+            if (control) {
+                if (window.PlayerView && window.PlayerView.applyPartyControl) {
+                    window.PlayerView.applyPartyControl(control);
+                }
+
+                sendData({ t: 'control', app: APP_ID, c: control, from: myId }, entry._id);
             }
 
             return;
@@ -826,16 +898,31 @@
             const state = cleanState(message.s);
             if (state) {
                 applyRemoteState(state);
+                sendData({ t: 'state', app: APP_ID, s: state, from: myId }, entry._id);
             }
             return;
         }
 
         if (message.t === 'hello') {
-            sendStateToPeer();
+            sendStateToPeer(entry);
         }
     }
 
-    function onGuestData(raw) {
+    function onGuestPeerClosed(entry) {
+        if (role !== 'guest' || peers.get(leaderId) !== entry) {
+            return;
+        }
+
+        peers.delete(leaderId);
+
+        if (!active || recovering) {
+            return;
+        }
+
+        beginHostRecovery();
+    }
+
+    function onGuestData(entry, raw) {
         let message;
         try {
             message = JSON.parse(raw.toString());
@@ -843,16 +930,20 @@
             return;
         }
 
-        if (!peer || !peer._authed) {
+        if (peers.get(leaderId) !== entry) {
+            return;
+        }
+
+        if (!entry._authed) {
             if (!validEnvelope(message) || message.t !== 'auth-ok' || message.app !== APP_ID) {
                 return;
             }
 
             hmac(roomSecret, 'host|' + String(message.n || '')).then((expected) => {
-                if (!peer || !safeEqual(expected, message.p)) {
+                if (peers.get(leaderId) !== entry || !safeEqual(expected, message.p)) {
                     setStatus('Ключ комнаты не совпал. Соединение отклонено.');
                     try {
-                        peer.destroy();
+                        entry.destroy();
                     } catch (error) {
                         /* noop */
                     }
@@ -860,9 +951,12 @@
                     return;
                 }
 
-                peer._authed = true;
-                peersAuthed = true;
+                entry._authed = true;
                 active = true;
+                recovering = false;
+                lastHostSeen = Date.now();
+                roster.add(myId);
+
                 if (connectTimer) {
                     clearTimeout(connectTimer);
                     connectTimer = 0;
@@ -873,8 +967,10 @@
                     joinTimer = 0;
                 }
 
+                clearRecoveryTimer();
                 updatePeers();
-                sendRawData({ t: 'hello', app: APP_ID, from: myId });
+                startGuestWatch();
+                sendToPeer(entry, { t: 'hello', app: APP_ID, from: myId });
             }).catch(() => {
                 setStatus('Ошибка проверки ключа комнаты.');
             });
@@ -886,13 +982,29 @@
             return;
         }
 
-        if (!allowMessage(peer)) {
+        if (!allowMessage(entry)) {
             try {
-                peer.destroy();
+                entry.destroy();
             } catch (error) {
                 /* noop */
             }
 
+            return;
+        }
+
+        lastHostSeen = Date.now();
+
+        if (message.t === 'roster') {
+            const ids = Array.isArray(message.ids)
+                ? message.ids.map((id) => text(id, 80)).filter(Boolean).slice(0, MAX_GUESTS)
+                : [];
+            roster = new Set(ids);
+            roster.add(myId);
+            if (message.host) {
+                leaderId = text(message.host, 80);
+            }
+
+            updatePeers();
             return;
         }
 
@@ -916,7 +1028,7 @@
         stopJoinRetry();
 
         const attempt = async () => {
-            if (role !== 'guest' || peersAuthed || peer) {
+            if (role !== 'guest' || active) {
                 stopJoinRetry();
                 return;
             }
@@ -937,7 +1049,7 @@
                 t: 'join',
                 room: roomId,
                 from: myId,
-                to: hostId,
+                to: leaderId || hostId,
                 n: nonce,
                 p: proof
             });
@@ -947,8 +1059,10 @@
         joinTimer = setInterval(attempt, JOIN_RETRY_MS);
 
         connectTimer = setTimeout(() => {
-            if (!peersAuthed) {
-                setStatus('Владелец комнаты не ответил. Проверьте ссылку и сеть.');
+            if (!active) {
+                setStatus(recovering
+                    ? 'Новый хост не отвечает. Пробуем другого участника…'
+                    : 'Владелец комнаты не ответил. Проверьте ссылку и сеть.');
             }
         }, CONNECT_TIMEOUT_MS + 10000);
     }
@@ -974,11 +1088,37 @@
             return;
         }
 
-        if (role === 'host' && message.from !== guestId) {
+        if (role === 'host') {
+            const entry = peers.get(String(message.from || ''));
+            if (!entry) {
+                return;
+            }
+
+            if (!rememberSignal(message.id)) {
+                return;
+            }
+
+            let payload;
+            try {
+                payload = await decryptSignal(message);
+            } catch (error) {
+                return;
+            }
+
+            if (!payload || !payload.signal) {
+                return;
+            }
+
+            try {
+                entry.signal(payload.signal);
+            } catch (error) {
+                /* noop */
+            }
+
             return;
         }
 
-        if (role === 'guest' && message.from !== hostId) {
+        if (role !== 'guest' || message.from !== leaderId) {
             return;
         }
 
@@ -997,34 +1137,36 @@
             return;
         }
 
-        if (role === 'guest' && !peer) {
+        if (!peers.has(leaderId)) {
             if (!window.SimplePeer) {
                 setStatus('WebRTC-модуль не загружен.');
                 return;
             }
 
-            peer = new window.SimplePeer({
+            const entry = new window.SimplePeer({
                 initiator: false,
                 trickle: false,
                 config: ICE
             });
 
-            peer._authed = false;
-            peer._rateAt = 0;
-            peer._rateCount = 0;
+            entry._authed = false;
+            entry._id = leaderId;
+            entry._rateAt = 0;
+            entry._rateCount = 0;
+            peers.set(leaderId, entry);
 
-            peer.on('signal', (signal) => {
-                publishSignal(hostId, signal).catch(() => {});
+            entry.on('signal', (signal) => {
+                publishSignal(leaderId, signal).catch(() => {});
             });
 
-            peer.on('connect', () => {
+            entry.on('connect', () => {
                 const nonce = randomToken(16);
                 hmac(roomSecret, 'guest|' + nonce).then((proof) => {
-                    if (!peer || !proof) {
+                    if (peers.get(leaderId) !== entry || !proof) {
                         return;
                     }
 
-                    sendRawData({
+                    sendToPeer(entry, {
                         t: 'auth',
                         app: APP_ID,
                         n: nonce,
@@ -1034,21 +1176,22 @@
                 }).catch(() => {});
             });
 
-            peer.on('data', onGuestData);
-            peer.on('close', onPeerClosed);
-            peer.on('error', (error) => {
+            entry.on('data', (raw) => onGuestData(entry, raw));
+            entry.on('close', () => onGuestPeerClosed(entry));
+            entry.on('error', (error) => {
                 setStatus('Ошибка WebRTC: ' + (error && error.message ? error.message : error));
             });
 
             setStatus('Устанавливаем P2P-соединение…');
         }
 
-        if (!peer) {
+        const target = peers.get(leaderId);
+        if (!target) {
             return;
         }
 
         try {
-            peer.signal(payload.signal);
+            target.signal(payload.signal);
         } catch (error) {
             /* noop */
         }
@@ -1059,7 +1202,7 @@
             return;
         }
 
-        if (message.to && message.to !== hostId) {
+        if (message.to && message.to !== hostId && message.to !== myId) {
             return;
         }
 
@@ -1079,29 +1222,21 @@
             return;
         }
 
-        if (guestAuthed && guestId && from !== guestId) {
+        const existing = peers.get(from);
+        if (existing) {
+            if (!existing.connected && lastOffers.has(from)) {
+                publishSignal(from, lastOffers.get(from)).catch(() => {});
+            }
+
+            return;
+        }
+
+        if (peers.size >= MAX_GUESTS) {
             publish({ t: 'busy', room: roomId, to: from, from: myId });
             return;
         }
 
-        if (guestId && guestId === from && peer) {
-            if (!peer.connected && lastOffer) {
-                publishSignal(guestId, lastOffer).catch(() => {});
-            }
-
-            return;
-        }
-
-        if (guestId && guestId !== from && peer && !guestAuthed) {
-            try {
-                peer.destroy();
-            } catch (error) {
-                /* noop */
-            }
-        }
-
-        guestId = from;
-        await createGuestPeer();
+        await createHostPeer(from);
     }
 
     async function onMqttMessage(receivedTopic, payload) {
@@ -1126,7 +1261,16 @@
             } else if (message.t === 'sig') {
                 await onSignalMessage(message);
             } else if (message.t === 'busy' && role === 'guest' && message.to === myId) {
-                setStatus('В комнате уже есть участник. Попросите владельца создать новую.');
+                setStatus('В комнате нет свободных мест. Попросите владельца создать новую.');
+            } else if (message.t === 'leader' && message.host) {
+                const nextHost = text(message.host, 80);
+                if (nextHost && nextHost !== myId) {
+                    if (role === 'host') {
+                        becomeGuestOf(nextHost);
+                    } else if (role === 'guest' && recovering) {
+                        leaderId = nextHost;
+                    }
+                }
             }
         } catch (error) {
             /* noop */
@@ -1136,7 +1280,7 @@
     function startHeartbeat() {
         stopHeartbeat();
         heartbeat = setInterval(() => {
-            if (role === 'host' && peersAuthed) {
+            if (role === 'host' && peerCount() > 0) {
                 sendState();
             }
         }, HEARTBEAT_MS);
@@ -1149,19 +1293,125 @@
         }
     }
 
-    function endPeer() {
-        if (peer) {
-            try {
-                peer.destroy();
-            } catch (error) {
-                /* noop */
+    function startGuestWatch() {
+        stopGuestWatch();
+        lastHostSeen = Date.now();
+        hostWatch = setInterval(() => {
+            if (role === 'guest' && active && !recovering &&
+                Date.now() - lastHostSeen > HEARTBEAT_MS * 3) {
+                beginHostRecovery();
             }
+        }, 2000);
+    }
+
+    function stopGuestWatch() {
+        if (hostWatch) {
+            clearInterval(hostWatch);
+            hostWatch = 0;
+        }
+    }
+
+    function clearRecoveryTimer() {
+        if (recoveryTimer) {
+            clearTimeout(recoveryTimer);
+            recoveryTimer = 0;
+        }
+    }
+
+    function beginHostRecovery() {
+        if (role !== 'guest' || recovering || !roomId) {
+            return;
         }
 
-        peer = null;
-        peersAuthed = false;
-        guestAuthed = false;
-        lastOffer = null;
+        recovering = true;
+        active = false;
+        stopGuestWatch();
+        stopJoinRetry();
+        clearRecoveryTimer();
+        setBadge('Совместный просмотр · переподключение');
+        setStatus('Хост отключился. Выбираем нового…');
+
+        recoveryCandidates = Array.from(roster)
+            .filter(Boolean)
+            .sort();
+        recoveryIndex = 0;
+        endPeers();
+
+        if (recoveryCandidates.length === 0) {
+            recoveryCandidates = [myId];
+        }
+
+        const selfIndex = recoveryCandidates.indexOf(myId);
+        if (selfIndex === 0) {
+            promoteToHost();
+            return;
+        }
+
+        attemptRecovery();
+    }
+
+    function attemptRecovery() {
+        if (!recovering || role !== 'guest') {
+            return;
+        }
+
+        if (recoveryIndex >= recoveryCandidates.length) {
+            setStatus('Не удалось выбрать нового хоста. Откройте ссылку комнаты заново.');
+            return;
+        }
+
+        const candidate = recoveryCandidates[recoveryIndex];
+        if (candidate === myId) {
+            promoteToHost();
+            return;
+        }
+
+        leaderId = candidate;
+        setStatus('Хост отключился. Подключаемся к участнику ' + candidate.slice(0, 4) + '…');
+        startJoinRetry();
+
+        recoveryTimer = setTimeout(() => {
+            if (recovering && role === 'guest' && !active) {
+                recoveryIndex += 1;
+                attemptRecovery();
+            }
+        }, CONNECT_TIMEOUT_MS);
+    }
+
+    function promoteToHost() {
+        if (role !== 'guest') {
+            return;
+        }
+
+        recovering = false;
+        active = true;
+        clearRecoveryTimer();
+        stopJoinRetry();
+        stopGuestWatch();
+        endPeers();
+        role = 'host';
+        leaderId = myId;
+        roster = new Set();
+        startHeartbeat();
+        updatePeers();
+        setStatus('Вы стали хостом комнаты. Остальные участники переподключаются.');
+        publish({ t: 'leader', room: roomId, host: myId, from: myId });
+    }
+
+    function becomeGuestOf(nextHost) {
+        if (!nextHost || nextHost === myId || role !== 'host') {
+            return;
+        }
+
+        stopHeartbeat();
+        endPeers();
+        role = 'guest';
+        leaderId = nextHost;
+        active = false;
+        recovering = false;
+        roster = new Set([myId]);
+        setStatus('Хост переключился. Подключаемся к новому участнику…');
+        startJoinRetry();
     }
 
     async function createRoom() {
@@ -1185,9 +1435,13 @@
 
         hostId = 'h' + randomId(14);
         myId = hostId;
+        leaderId = hostId;
         roomId = randomId(20);
         roomSecret = randomToken(24);
         topic = TOPIC_PREFIX + roomId;
+        peers = new Map();
+        lastOffers = new Map();
+        roster = new Set();
 
         if (!roomSecret) {
             role = '';
@@ -1256,7 +1510,7 @@
             return;
         }
 
-        if (role === 'guest' && hostId === target && roomId === roomKey && (peersAuthed || peer)) {
+        if (role === 'guest' && hostId === target && roomId === roomKey && active) {
             return;
         }
 
@@ -1269,11 +1523,14 @@
 
         role = 'guest';
         hostId = target;
+        leaderId = target;
         roomId = roomKey;
         roomSecret = key;
-        guestId = 'g' + randomId(14);
-        myId = guestId;
+        myId = 'g' + randomId(14);
         topic = TOPIC_PREFIX + roomId;
+        peers = new Map();
+        lastOffers = new Map();
+        roster = new Set([myId]);
         showModal(false);
         setStatus('Подключаемся к комнате…');
 
@@ -1305,26 +1562,31 @@
     function leave(silent) {
         stopHeartbeat();
         stopJoinRetry();
+        stopGuestWatch();
+        clearRecoveryTimer();
 
         // Сбрасываем роль до закрытия соединений, чтобы их обработчики
         // не перезаписали статус «Вы вышли из комнаты».
         role = '';
 
-        endPeer();
+        endPeers();
         destroySignalClient();
 
         roomId = '';
         hostId = '';
-        guestId = '';
+        leaderId = '';
         myId = '';
         roomSecret = '';
         signalKey = null;
         topic = '';
         active = false;
-        peersAuthed = false;
-        guestAuthed = false;
+        recovering = false;
+        recoveryCandidates = [];
+        recoveryIndex = 0;
+        peers = new Map();
+        lastOffers = new Map();
+        roster = new Set();
         link = '';
-        lastOffer = null;
         seen = new Set();
 
         setBadge('');
@@ -1340,7 +1602,7 @@
     }
 
     function sendState() {
-        if (!peersAuthed || !peer || !peer._authed) {
+        if (!active || peerCount() === 0) {
             return;
         }
 
@@ -1353,7 +1615,7 @@
     }
 
     function sendControl(control) {
-        if (!peersAuthed || !peer) {
+        if (!active || peerCount() === 0) {
             return;
         }
 
