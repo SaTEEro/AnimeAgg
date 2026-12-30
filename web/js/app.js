@@ -3791,7 +3791,7 @@
         const state = current
             ? '<span class="chrono__state">Вы здесь</span>'
             : (!available
-                ? '<span class="chrono__state chrono__state--missing">На поддерживаемых источниках не найдено</span>'
+                ? '<span class="chrono__state chrono__state--missing" title="На поддерживаемых источниках не найдено">Нет на источниках</span>'
                 : '');
 
         const body = '' +
@@ -3800,9 +3800,9 @@
             '<span class="chrono__poster"><img src="' + escapeHtml(cover) + '" alt="' +
             escapeHtml(title) + '" loading="lazy" decoding="async" draggable="false"></span>' +
             '<span class="chrono__name">' + escapeHtml(title) + '</span>' +
-            (meta ? '<span class="chrono__meta">' + escapeHtml(meta) + '</span>' : '') +
-            (range ? '<span class="chrono__range">' + escapeHtml(range) + '</span>' : '') +
-            state;
+            (meta ? '<span class="chrono__meta">' + escapeHtml(meta) + '</span>' : '<span class="chrono__meta"></span>') +
+            '<span class="chrono__range">' + escapeHtml(range) + '</span>' +
+            '<span class="chrono__state-slot">' + state + '</span>';
 
         const classes = 'chrono__item' + (current ? ' is-current' : '') +
             (!available ? ' is-missing' : '');
