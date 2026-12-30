@@ -1498,6 +1498,17 @@
             return;
         }
 
+        // В активной комнате кнопка «Поделиться» должна копировать именно
+        // ссылку комнаты, а не обычную ссылку на тайтл: иначе друг откроет
+        // тайтл, но не попадёт в совместный просмотр.
+        if (window.Party && typeof window.Party.getLink === 'function') {
+            const partyLink = window.Party.getLink();
+            if (partyLink) {
+                Bridge.send('app.copy', { text: partyLink });
+                return;
+            }
+        }
+
         const sourceId = (request && request.sourceId) || info.sourceId || '';
         const detailUrl = (request && request.detailUrl) || info.siteUrl || '';
         const selectedVoice = el.voiceSelect && el.voiceSelect.options[el.voiceSelect.selectedIndex]

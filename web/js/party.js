@@ -1531,7 +1531,7 @@
         peers = new Map();
         lastOffers = new Map();
         roster = new Set([myId]);
-        showModal(false);
+        showModal(true);
         setStatus('Подключаемся к комнате…');
 
         try {
