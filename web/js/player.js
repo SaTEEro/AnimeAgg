@@ -458,6 +458,11 @@
         return document.body.classList.contains('is-embed');
     }
 
+    function safeEmbedUrl(value) {
+        const text = String(value || '').trim();
+        return /^https?:\/\//i.test(text) ? text : '';
+    }
+
     /* ------------------------- Закладки ------------------------- */
 
     function bookmarkId() {
@@ -844,8 +849,11 @@
             showSpinner(false);
             hideError();
             if (voice.vkId && voice.vkId.indexOf('http') === 0) {
-                el.embedFrame.hidden = false;
-                el.embedFrame.src = voice.vkId;
+                const embedUrl = safeEmbedUrl(voice.vkId);
+                if (embedUrl) {
+                    el.embedFrame.hidden = false;
+                    el.embedFrame.src = embedUrl;
+                }
             }
 
             return;
@@ -2502,10 +2510,16 @@
             }
 
             if (embed) {
+                const embedUrl = safeEmbedUrl(info.embedUrl);
+                if (!embedUrl) {
+                    showError('Источник вернул некорректный адрес встроенного плеера.');
+                    return;
+                }
+
                 el.video.pause();
                 el.video.removeAttribute('src');
                 el.video.load();
-                el.embedFrame.src = info.embedUrl;
+                el.embedFrame.src = embedUrl;
                 el.embedFrame.hidden = false;
                 el.sub.textContent = [info.sourceName, 'встроенный плеер'].filter(Boolean).join(' · ');
                 showSpinner(false);
@@ -2584,12 +2598,18 @@
             }
 
             if (message.embedUrl) {
+                const embedUrl = safeEmbedUrl(message.embedUrl);
+                if (!embedUrl) {
+                    notifyFailure('Источник вернул некорректный адрес встроенного плеера.');
+                    return;
+                }
+
                 document.body.classList.remove('is-announcement');
                 document.body.classList.add('is-embed');
                 if (message.sourceId) {
                     info.sourceId = message.sourceId;
                 }
-                el.embedFrame.src = message.embedUrl;
+                el.embedFrame.src = embedUrl;
                 el.embedFrame.hidden = false;
                 showSpinner(false);
                 hideError();

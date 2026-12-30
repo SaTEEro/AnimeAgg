@@ -261,6 +261,7 @@ namespace AnimeAgg.App
 
                 core.WebMessageReceived += OnWebMessage;
                 core.NewWindowRequested += OnNewWindowRequested;
+                core.NavigationStarting += OnNavigationStarting;
 
                 // CDN DreamersCast не отдаёт CORS — проксируем HLS через приложение.
                 core.AddWebResourceRequestedFilter(
@@ -487,8 +488,39 @@ namespace AnimeAgg.App
 
         private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
         {
+            // Попапы сторонних плееров не должны открывать браузер.
             e.Handled = true;
-            OpenExternal(e.Uri);
+        }
+
+        private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            if (IsTrustedAppUri(e.Uri))
+            {
+                return;
+            }
+
+            e.Cancel = true;
+        }
+
+        private static bool IsTrustedAppUri(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            if (string.Equals(value, "about:blank", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!Uri.TryCreate(value, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            return string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(uri.Host, VirtualHost, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -573,6 +605,12 @@ namespace AnimeAgg.App
 
         private async void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
+            if (!IsTrustedAppUri(e.Source))
+            {
+                Debug.WriteLine("[bridge] rejected source: " + e.Source);
+                return;
+            }
+
             Dictionary<string, object> message;
             try
             {

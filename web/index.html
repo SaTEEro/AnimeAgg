@@ -149,6 +149,7 @@
             <div class="stage" id="stage">
                 <video id="video" playsinline preload="metadata"></video>
                 <iframe id="embedFrame" class="embed-frame" title="Плеер источника" hidden
+                        sandbox="allow-scripts allow-same-origin allow-forms allow-presentation"
                         allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
                         allowfullscreen referrerpolicy="no-referrer"></iframe>
 
@@ -314,8 +315,7 @@
         </div>
         <div class="party__body">
             <div class="party__status" id="partyStatus">
-                <span class="party__spinner" id="partySpinner" hidden></span>
-                <span id="partyStatusText">Создаём комнату…</span>
+                <span class="party__status-text" id="partyStatusText">Создаём комнату…</span>
             </div>
 
             <label class="party__link" id="partyLinkWrap" hidden>

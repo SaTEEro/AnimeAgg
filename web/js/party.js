@@ -371,8 +371,11 @@
             ui.status.textContent = value;
         }
 
-        if (ui && ui.spinner) {
-            ui.spinner.hidden = !/Подключа|Пробуем|Создаём|Устанавливаем|проверяем|переподключ|Ждём/i.test(value);
+        if (ui && ui.statusBox) {
+            ui.statusBox.classList.toggle(
+                'is-loading',
+                /Подключа|Пробуем|Создаём|Устанавливаем|проверяем|переподключ|Ждём/i.test(value)
+            );
         }
     }
 
@@ -574,7 +577,7 @@
             modal: $('partyModal'),
             close: $('partyClose'),
             status: $('partyStatusText'),
-            spinner: $('partySpinner'),
+            statusBox: $('partyStatus'),
             linkWrap: $('partyLinkWrap'),
             link: $('partyLink'),
             copy: $('partyCopy'),

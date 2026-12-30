@@ -3148,19 +3148,33 @@ body.is-player .toasts {
     color: var(--text-dim);
 }
 
-.party__spinner {
-    width: 15px;
-    height: 15px;
-    flex: 0 0 auto;
-    border: 2px solid rgba(196, 181, 253, 0.25);
-    border-top-color: #c4b5fd;
-    border-radius: 50%;
-    animation: party-spin 0.75s linear infinite;
+.party__status-text {
+    display: inline-block;
 }
 
-@keyframes party-spin {
+.party__status.is-loading .party__status-text {
+    color: transparent;
+    background: linear-gradient(
+        100deg,
+        #8b7ab8 18%,
+        #e9d5ff 36%,
+        #67e8f9 50%,
+        #e9d5ff 64%,
+        #8b7ab8 82%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    animation: party-shimmer 1.7s linear infinite;
+}
+
+@keyframes party-shimmer {
+    from {
+        background-position: 180% 0;
+    }
+
     to {
-        transform: rotate(360deg);
+        background-position: -80% 0;
     }
 }
 
