@@ -313,7 +313,10 @@
             <button class="party__close" id="partyClose" type="button" aria-label="Закрыть">×</button>
         </div>
         <div class="party__body">
-            <div class="party__status" id="partyStatus">Создаём комнату…</div>
+            <div class="party__status" id="partyStatus">
+                <span class="party__spinner" id="partySpinner" hidden></span>
+                <span id="partyStatusText">Создаём комнату…</span>
+            </div>
 
             <label class="party__link" id="partyLinkWrap" hidden>
                 <span>Ссылка для друзей</span>

@@ -370,6 +370,10 @@
         if (ui && ui.status) {
             ui.status.textContent = value;
         }
+
+        if (ui && ui.spinner) {
+            ui.spinner.hidden = !/Подключа|Пробуем|Создаём|Устанавливаем|проверяем|переподключ|Ждём/i.test(value);
+        }
     }
 
     function setBadge(content) {
@@ -565,7 +569,8 @@
             badge: $('partyBadge'),
             modal: $('partyModal'),
             close: $('partyClose'),
-            status: $('partyStatus'),
+            status: $('partyStatusText'),
+            spinner: $('partySpinner'),
             linkWrap: $('partyLinkWrap'),
             link: $('partyLink'),
             copy: $('partyCopy'),
@@ -1466,6 +1471,18 @@
                     publishRelay(from, { op: 'state', s: state, from: myId });
                 }
                 startHeartbeat();
+
+                // Повторяем состояние чуть позже: третий гость успевает
+                // получить его даже при потере первого relay-пакета.
+                setTimeout(() => {
+                    if (role === 'host' && relayGuests.has(from)) {
+                        broadcastRoster();
+                        const repeat = cleanState(playerState());
+                        if (repeat) {
+                            publishRelay(from, { op: 'state', s: repeat, from: myId });
+                        }
+                    }
+                }, 1500);
                 return;
             }
 

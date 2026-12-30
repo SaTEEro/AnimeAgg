@@ -3112,9 +3112,13 @@ body.is-player .toasts {
 }
 
 .party__close {
+    display: flex;
+    align-items: center;
+    justify-content: center;
     flex: 0 0 auto;
     width: 32px;
     height: 32px;
+    padding: 0;
     border-radius: 9px;
     color: var(--text-dim);
     font-size: 22px;
@@ -3135,9 +3139,29 @@ body.is-player .toasts {
 }
 
 .party__status {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 20px;
     font-size: 13.5px;
     line-height: 1.5;
     color: var(--text-dim);
+}
+
+.party__spinner {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 auto;
+    border: 2px solid rgba(196, 181, 253, 0.25);
+    border-top-color: #c4b5fd;
+    border-radius: 50%;
+    animation: party-spin 0.75s linear infinite;
+}
+
+@keyframes party-spin {
+    to {
+        transform: rotate(360deg);
+    }
 }
 
 .party__link {
