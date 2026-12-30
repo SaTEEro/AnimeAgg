@@ -769,6 +769,10 @@ namespace AnimeAgg.App
                     case "app.log":
                         Debug.WriteLine("[js] " + JsonUtil.GetString(message, "message"));
                         break;
+
+                    case "app.partyLog":
+                        AppendPartyLog(JsonUtil.GetString(message, "message"));
+                        break;
                 }
             }
             catch (Exception ex)
@@ -1416,6 +1420,28 @@ namespace AnimeAgg.App
                 { "type", "app.link" },
                 { "token", token }
             });
+        }
+
+        private static void AppendPartyLog(string message)
+        {
+            try
+            {
+                var directory = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "AnimeAgg");
+                Directory.CreateDirectory(directory);
+
+                var path = Path.Combine(directory, "party.log");
+                File.AppendAllText(
+                    path,
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " +
+                    (message ?? string.Empty) + Environment.NewLine,
+                    new System.Text.UTF8Encoding(false));
+            }
+            catch
+            {
+                // диагностический лог не должен ломать приложение
+            }
         }
 
         private void Send(Dictionary<string, object> message)

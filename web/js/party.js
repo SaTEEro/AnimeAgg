@@ -111,6 +111,29 @@
         return document.getElementById(id);
     }
 
+    function partyLog(event, details) {
+        try {
+            let payload = '';
+            if (details !== undefined && details !== null) {
+                payload = typeof details === 'string' ? details : JSON.stringify(details);
+            }
+
+            if (payload.length > 2000) {
+                payload = payload.slice(0, 2000) + '…';
+            }
+
+            const version = $('appVersion') ? $('appVersion').textContent : '';
+            if (window.Bridge && window.Bridge.send) {
+                window.Bridge.send('app.partyLog', {
+                    message: '[' + version + '] ' + event +
+                        (payload ? ' ' + payload : '')
+                });
+            }
+        } catch (error) {
+            /* noop */
+        }
+    }
+
     function randomId(length) {
         const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
         let value = '';
@@ -339,8 +362,10 @@
     }
 
     function setStatus(content) {
+        const value = String(content || '');
+        partyLog('status', value);
         if (ui && ui.status) {
-            ui.status.textContent = String(content || '');
+            ui.status.textContent = value;
         }
     }
 
@@ -558,6 +583,23 @@
                 showModal(false);
             }
         });
+
+        partyLog('init', {
+            mqtt: !!(window.mqtt && window.mqtt.connect),
+            simplePeer: !!window.SimplePeer,
+            crypto: !!(window.crypto && window.crypto.subtle),
+            online: navigator.onLine,
+            ua: navigator.userAgent
+        });
+
+        if (window.Bridge && window.Bridge.on) {
+            window.Bridge.on('config', (message) => {
+                partyLog('config', { version: message && message.version });
+            });
+        }
+
+        window.addEventListener('online', () => partyLog('network', 'online'));
+        window.addEventListener('offline', () => partyLog('network', 'offline'));
     }
 
     function destroySignalClient() {
@@ -591,9 +633,12 @@
                     keepalive: 30
                 });
             } catch (error) {
+                partyLog('mqtt.throw', { url: brokerUrl, error: String(error) });
                 reject(error);
                 return;
             }
+
+            partyLog('mqtt.start', { url: brokerUrl, room: room });
 
             const timer = setTimeout(() => {
                 if (done) {
@@ -607,6 +652,7 @@
                     /* noop */
                 }
 
+                partyLog('mqtt.timeout', { url: brokerUrl });
                 reject(new Error('Сигнальный сервер не ответил.'));
             }, CONNECT_TIMEOUT_MS);
 
@@ -618,6 +664,7 @@
 
                     done = true;
                     clearTimeout(timer);
+                    partyLog('mqtt.ok', { url: brokerUrl });
                     resolve(instance);
                 });
             });
@@ -630,6 +677,7 @@
 
                 done = true;
                 clearTimeout(timer);
+                partyLog('mqtt.fail', { url: brokerUrl, error: String(error || '') });
                 reject(error || new Error('Ошибка сигнального сервера'));
             });
         });
@@ -803,12 +851,17 @@
         });
 
         entry.on('connect', () => {
+            partyLog('webrtc.host.connect', { guest: id });
             setStatus('Гость подключается, проверяем ключ…');
         });
 
         entry.on('data', (raw) => onHostData(entry, raw));
         entry.on('close', () => onHostPeerClosed(id, entry));
         entry.on('error', (error) => {
+            partyLog('webrtc.host.error', {
+                guest: id,
+                error: error && error.message ? error.message : String(error)
+            });
             setStatus('Ошибка WebRTC: ' + (error && error.message ? error.message : error));
         });
 
@@ -880,6 +933,7 @@
 
                     entry._authed = true;
                     roster.add(entry._id);
+                    partyLog('webrtc.host.auth-ok', { guest: entry._id });
                     sendToPeer(entry, {
                         t: 'auth-ok',
                         app: APP_ID,
@@ -992,6 +1046,7 @@
                 recovering = false;
                 lastHostSeen = Date.now();
                 roster.add(myId);
+                partyLog('webrtc.guest.auth-ok', { host: leaderId });
 
                 if (connectTimer) {
                     clearTimeout(connectTimer);
@@ -1071,6 +1126,7 @@
 
             const nonce = randomToken(12);
             let proof = '';
+            partyLog('join.attempt', { broker: BROKERS[brokerIndex], ntfy: ntfyActive });
             try {
                 proof = await hmac(roomSecret, 'join|' + myId + '|' + nonce);
             } catch (error) {
@@ -1197,6 +1253,7 @@
             });
 
             entry.on('connect', () => {
+                partyLog('webrtc.guest.connect', { host: leaderId });
                 const nonce = randomToken(16);
                 hmac(roomSecret, 'guest|' + nonce).then((proof) => {
                     if (peers.get(leaderId) !== entry || !proof) {
@@ -1216,6 +1273,10 @@
             entry.on('data', (raw) => onGuestData(entry, raw));
             entry.on('close', () => onGuestPeerClosed(entry));
             entry.on('error', (error) => {
+                partyLog('webrtc.guest.error', {
+                    host: leaderId,
+                    error: error && error.message ? error.message : String(error)
+                });
                 setStatus('Ошибка WebRTC: ' + (error && error.message ? error.message : error));
             });
 
@@ -1256,17 +1317,21 @@
         }
 
         if (!safeEqual(expected, message.p)) {
+            partyLog('join.bad-proof', { from: from });
             return;
         }
 
         const existing = peers.get(from);
         if (existing) {
+            partyLog('join.existing', { from: from });
             if (!existing.connected && lastOffers.has(from)) {
                 publishSignal(from, lastOffers.get(from)).catch(() => {});
             }
 
             return;
         }
+
+        partyLog('join.accepted', { from: from, peers: peers.size });
 
         if (peers.size >= MAX_GUESTS) {
             publish({ t: 'busy', room: roomId, to: from, from: myId });
@@ -1294,8 +1359,10 @@
 
         try {
             if (message.t === 'join') {
+                partyLog('mqtt.join', { from: message.from, to: message.to });
                 await onJoinMessage(message);
             } else if (message.t === 'sig') {
+                partyLog('mqtt.sig', { from: message.from, to: message.to });
                 await onSignalMessage(message);
             } else if (message.t === 'busy' && role === 'guest' && message.to === myId) {
                 setStatus('В комнате нет свободных мест. Попросите владельца создать новую.');
@@ -1462,6 +1529,7 @@
 
         ntfyActive = true;
         ntfySeen = new Set();
+        partyLog('ntfy.start', { topic: ntfyTopic() });
         setStatus('Подключаемся через резервный HTTPS-канал…');
 
         const poll = async () => {
@@ -1503,15 +1571,20 @@
                             ntfySeen.clear();
                         }
 
+                        partyLog('ntfy.message', {
+                            id: item.id,
+                            size: String(item.message || '').length
+                        });
+
                         try {
                             onMqttMessage(topic, item.message);
                         } catch (error) {
-                            /* noop */
+                            partyLog('ntfy.handle-error', String(error));
                         }
                     });
                 }
             } catch (error) {
-                /* retry */
+                partyLog('ntfy.poll-error', String(error));
             }
 
             if (ntfyActive) {
@@ -1540,7 +1613,16 @@
             method: 'POST',
             headers: { 'Content-Type': 'text/plain' },
             body: JSON.stringify(message)
-        }).catch(() => {});
+        }).then((response) => {
+            if (!response.ok) {
+                partyLog('ntfy.publish-fail', {
+                    type: message && message.t,
+                    status: response.status
+                });
+            }
+        }).catch((error) => {
+            partyLog('ntfy.publish-error', String(error));
+        });
     }
 
     function attachSignal(url, instance) {
@@ -1575,6 +1657,7 @@
         }
 
         brokerIndex += 1;
+        partyLog('broker.next', { index: brokerIndex, total: BROKERS.length });
         if (brokerIndex >= BROKERS.length) {
             startNtfy();
             startJoinRetry();
@@ -1631,6 +1714,7 @@
         roomId = randomId(20);
         roomSecret = randomToken(24);
         topic = TOPIC_PREFIX + roomId;
+        partyLog('room.create', { host: hostId, room: roomId });
         peers = new Map();
         lastOffers = new Map();
         roster = new Set();
@@ -1736,6 +1820,7 @@
         roomSecret = key;
         myId = 'g' + randomId(14);
         topic = TOPIC_PREFIX + roomId;
+        partyLog('join.start', { host: target, room: roomKey, myId: myId });
         peers = new Map();
         lastOffers = new Map();
         roster = new Set([myId]);
