@@ -1904,6 +1904,7 @@
                     break;
                 case 'ArrowUp':
                     event.preventDefault();
+                    el.video.muted = false;
                     el.video.volume = Math.min(1, el.video.volume + 0.05);
                     updateVolumeUi();
                     break;
@@ -2813,6 +2814,13 @@
 
         seasonNumber(title) {
             return seasonNumberFromTitle(title);
+        },
+
+        currentPosition() {
+            return {
+                season: currentSeason,
+                episode: currentEpisode
+            };
         },
 
         reset() {

@@ -2834,6 +2834,11 @@ body.is-player .toasts {
     scrollbar-color: var(--surface-3) transparent;
 }
 
+.chrono__rail.is-dragging {
+    cursor: grabbing;
+    user-select: none;
+}
+
 .chrono__rail::-webkit-scrollbar {
     height: 8px;
 }
@@ -2951,6 +2956,8 @@ body.is-player .toasts {
     height: 100%;
     object-fit: cover;
     display: block;
+    -webkit-user-drag: none;
+    user-select: none;
 }
 
 .chrono__item.is-missing .chrono__poster img {
@@ -2981,6 +2988,15 @@ body.is-player .toasts {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+.chrono__range {
+    display: block;
+    margin-top: 2px;
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.25;
+    color: #c4b5fd;
 }
 
 .chrono__state {

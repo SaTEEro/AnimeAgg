@@ -166,7 +166,7 @@
     const SHIKI_KEY = 'animeagg.shiki.v10';
     const SHIKI_DESC_KEY = 'animeagg.shiki.desc.v1';
     const SHIKI_PAGE_KEY = 'animeagg.shiki.pages.v1';
-    const SHIKI_FRANCHISE_KEY = 'animeagg.shiki.franchise.v1';
+    const SHIKI_FRANCHISE_KEY = 'animeagg.shiki.franchise.v2';
     const SHIKI_GENRES_KEY = 'animeagg.shiki.genres.v2';
     const SHIKI_TTL = 7 * 24 * 60 * 60 * 1000;
     const SHIKI_GAP = 300;
@@ -299,6 +299,7 @@
                 date: aired,
                 kind: anime.kind || '',
                 status: anime.status || '',
+                episodes: Number(anime.episodes) || 0,
                 image: anime.image && anime.image.original
                     ? 'https://shikimori.io' + anime.image.original
                     : ''
@@ -314,12 +315,14 @@
                 date: entry.airedOn || entry.releasedOn || '',
                 kind: entry.kind || '',
                 status: entry.status || '',
+                episodes: Number(entry.episodes) || 0,
                 image: entry.image || ''
             };
         }
 
-        /// Собирает цепочку приквелов/сиквелов вокруг тайтла. «Другие» связи
-        /// (спешлы, адаптации) в хронологию не попадают — только основной сюжет.
+        /// Собирает цепочку приквелов/сиквелов и связанные фильмы/OVA вокруг
+        /// тайтла. Основной сюжет задаёт порядок, фильмы и спешлы добавляются
+        /// к франшизе и сортируются по году или по расписанию показов.
         async function loadFranchise(rootId) {
             const key = String(rootId || '');
             if (!key) {
@@ -342,7 +345,7 @@
             }
 
             let guard = 0;
-            while (queue.length > 0 && nodes.size < 40 && guard < 60) {
+            while (queue.length > 0 && nodes.size < 80 && guard < 120) {
                 guard += 1;
                 const id = queue.shift();
                 let related = [];
@@ -365,8 +368,14 @@
                         relation.indexOf('продолжение') >= 0;
                     const isPrequel = relation.indexOf('prequel') >= 0 ||
                         relation.indexOf('предыстория') >= 0;
+                    const kind = String(anime.kind || '');
+                    const isExtra = kind === 'movie' ||
+                        kind === 'ova' ||
+                        kind === 'ona' ||
+                        kind === 'special' ||
+                        kind === 'tv_special';
 
-                    if (!isSequel && !isPrequel) {
+                    if (!isSequel && !isPrequel && !isExtra) {
                         return;
                     }
 
@@ -374,11 +383,15 @@
                         nodes.set(other, nodeFromAnime(anime));
                     }
 
-                    edges.push(isSequel
-                        ? { from: id, to: other }
-                        : { from: other, to: id });
+                    if (isSequel) {
+                        edges.push({ from: id, to: other });
+                    } else if (isPrequel) {
+                        edges.push({ from: other, to: id });
+                    }
 
-                    if (!seen.has(other) && nodes.size < 40) {
+                    // Фильмы и спешлы не раскручиваем рекурсивно: их связи
+                    // почти всегда дублируют основной сериал и только шумят.
+                    if ((isSequel || isPrequel) && !seen.has(other) && nodes.size < 80) {
                         seen.add(other);
                         queue.push(other);
                     }
@@ -3575,6 +3588,101 @@
         return result;
     }
 
+    /// Расписание фильмов One Piece: после какой серии сериала их смотреть.
+    /// Значения — из общепринятого порядка просмотра; используются, когда
+    /// Shikimori не даёт более точной привязки к эпизодам.
+    const CHRONO_ONE_PIECE_AFTER = {
+        2000: 18,
+        2001: 52,
+        2002: 102,
+        2003: 130,
+        2004: 143,
+        2005: 224,
+        2006: 228,
+        2007: 130,
+        2008: 325,
+        2009: 381,
+        2011: 381,
+        2012: 578,
+        2016: 750,
+        2019: 896,
+        2022: 1085
+    };
+
+    const CHRONO_SERIES_SCHEDULES = [
+        {
+            test: /one piece|ван пис/,
+            movies: CHRONO_ONE_PIECE_AFTER
+        }
+    ];
+
+    function chronoScheduleFor(nodes) {
+        return CHRONO_SERIES_SCHEDULES.find((schedule) => (nodes || []).some((node) =>
+            node && node.kind === 'tv' &&
+            schedule.test.test(normalize((node.title || '') + ' ' + (node.altTitle || ''))))) || null;
+    }
+
+    function chronoSegmentNode(series, from, to) {
+        return Object.assign({}, series, {
+            key: String(series.id) + ':' + from + '-' + (to || 'end'),
+            fromEpisode: from,
+            toEpisode: to || 0
+        });
+    }
+
+    /// Разбивает длинный сериал на отрезки между фильмами и вставляет фильмы
+    /// в нужные места. Для остальных франшиз порядок остаётся по годам.
+    function chronoApplyMovieSchedule(nodes, maxEpisode) {
+        const schedule = chronoScheduleFor(nodes);
+        if (!schedule) {
+            return nodes;
+        }
+
+        const series = (nodes || [])
+            .filter((node) => node && node.kind === 'tv' &&
+                schedule.test.test(normalize((node.title || '') + ' ' + (node.altTitle || ''))))
+            .sort((a, b) => (Number(b.episodes) || 0) - (Number(a.episodes) || 0))[0];
+
+        if (!series) {
+            return nodes;
+        }
+
+        const movies = (nodes || []).filter((node) =>
+            node && node.kind === 'movie' && schedule.movies[node.year] != null);
+
+        if (movies.length === 0) {
+            return nodes;
+        }
+
+        const cuts = new Map();
+        movies.forEach((movie) => {
+            const cut = Number(schedule.movies[movie.year]) || 0;
+            if (!cuts.has(cut)) {
+                cuts.set(cut, []);
+            }
+
+            cuts.get(cut).push(Object.assign({}, movie, {
+                key: 'movie:' + movie.id
+            }));
+        });
+
+        const result = [];
+        let start = 1;
+
+        Array.from(cuts.keys()).sort((a, b) => a - b).forEach((cut) => {
+            if (cut >= start) {
+                result.push(chronoSegmentNode(series, start, cut));
+            }
+
+            cuts.get(cut).sort(chronoCompare).forEach((movie) => result.push(movie));
+            start = Math.max(start, cut + 1);
+        });
+
+        const end = Math.max(Number(series.episodes) || 0, Number(maxEpisode) || 0);
+        result.push(chronoSegmentNode(series, start, end >= start ? end : 0));
+        return result;
+    }
+
     function chronoNumbers(value) {
         return normalize(value)
             .split(' ')
@@ -3664,13 +3772,20 @@
         clearChronology();
     }
 
-    function chronoMarkupItem(node, index, currentId) {
+    function chronoMarkupItem(node, index, currentId, currentEpisode, fallbackCover) {
         const id = String(node.id);
-        const current = id === String(currentId);
+        const episode = Number(currentEpisode) || 0;
+        const from = Number(node.fromEpisode) || 0;
+        const to = Number(node.toEpisode) || 0;
+        const inSegment = !from || (episode >= from && (!to || episode <= to));
+        const current = id === String(currentId) && inSegment;
         const source = chronoPickSource(node.card);
         const available = !!source;
         const title = node.title || node.altTitle || 'Без названия';
-        const cover = (node.card && node.card.coverUrl) || node.image || PLACEHOLDER;
+        const cover = (node.card && node.card.coverUrl) || node.image || fallbackCover || PLACEHOLDER;
+        const range = from
+            ? ('серии ' + from + (to ? '–' + to : '+'))
+            : '';
         const meta = [node.year || '', chronoKindLabel(node.kind)].filter(Boolean).join(' · ');
 
         const state = current
@@ -3683,9 +3798,10 @@
             '<span class="chrono__year">' + escapeHtml(node.year || '') + '</span>' +
             '<span class="chrono__track"><span class="chrono__dot">' + (index + 1) + '</span></span>' +
             '<span class="chrono__poster"><img src="' + escapeHtml(cover) + '" alt="' +
-            escapeHtml(title) + '" loading="lazy" decoding="async"></span>' +
+            escapeHtml(title) + '" loading="lazy" decoding="async" draggable="false"></span>' +
             '<span class="chrono__name">' + escapeHtml(title) + '</span>' +
             (meta ? '<span class="chrono__meta">' + escapeHtml(meta) + '</span>' : '') +
+            (range ? '<span class="chrono__range">' + escapeHtml(range) + '</span>' : '') +
             state;
 
         const classes = 'chrono__item' + (current ? ' is-current' : '') +
@@ -3702,10 +3818,11 @@
 
         return '<button class="' + classes + '" type="button" data-chrono-open="1" data-source="' +
             escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) +
-            '" title="Открыть: ' + escapeHtml(title) + '">' + body + '</button>';
+            (from ? '" data-season="1" data-episode="' + from : '') +
+            '" title="Открыть: ' + escapeHtml(title + (range ? ' · ' + range : '')) + '">' + body + '</button>';
     }
 
-    function renderChronology(nodes, currentId) {
+    function renderChronology(nodes, currentId, currentEpisode) {
         if (!el || !el.chrono || !el.chronoRail) {
             return;
         }
@@ -3716,12 +3833,20 @@
                 pluralize(nodes.length, 'тайтл', 'тайтла', 'тайтлов');
         }
 
+        const main = nodes.find((node) => node.fromEpisode) ||
+            nodes.find((node) => node.kind === 'tv') ||
+            nodes[0] ||
+            null;
+        const fallbackCover = (main && main.card && main.card.coverUrl) ||
+            (main && main.image) ||
+            '';
+
         el.chronoRail.innerHTML = nodes
-            .map((node, index) => chronoMarkupItem(node, index, currentId))
+            .map((node, index) => chronoMarkupItem(node, index, currentId, currentEpisode, fallbackCover))
             .join('');
     }
 
-    async function resolveChronologyCards(nodes, currentId, token) {
+    async function resolveChronologyCards(nodes, currentId, token, currentEpisode) {
         const cards = loadedCards();
         nodes.forEach((node) => {
             node.card = chronoFindCard(node, cards);
@@ -3731,14 +3856,14 @@
             return;
         }
 
-        renderChronology(nodes, currentId);
+        renderChronology(nodes, currentId, currentEpisode);
 
         const missing = nodes.filter((node) => !node.card);
         const started = Date.now();
         let searched = 0;
 
         for (const node of missing) {
-            if (token !== chronologyToken || Date.now() - started > 25000 || searched >= 12) {
+            if (token !== chronologyToken || Date.now() - started > 45000 || searched >= 24) {
                 break;
             }
 
@@ -3771,7 +3896,7 @@
                 }
             }
 
-            renderChronology(nodes, currentId);
+            renderChronology(nodes, currentId, currentEpisode);
         }
     }
 
@@ -3830,16 +3955,25 @@
             return;
         }
 
-        const nodes = chronoOrder(graph.nodes, graph.edges);
+        const ordered = chronoOrder(graph.nodes, graph.edges);
+        const position = window.PlayerView && typeof window.PlayerView.currentPosition === 'function'
+            ? window.PlayerView.currentPosition()
+            : { season: 1, episode: 0 };
+        const currentEpisode = Number(position && position.episode) || 0;
+        const maxEpisode = (message && Array.isArray(message.episodes) ? message.episodes : [])
+            .reduce((max, episode) => Math.max(max, Number(episode && episode.episode) || 0), 0);
+        const nodes = chronoApplyMovieSchedule(ordered, maxEpisode);
+
         if (nodes.length < 2) {
             clearChronology();
             return;
         }
 
-        await resolveChronologyCards(nodes, entry.id, token);
+        await resolveChronologyCards(nodes, entry.id, token, currentEpisode);
     }
 
-    function savedSourceFor(item) {        if (!item || !item.title || !window.AppBookmarks) {
+    function savedSourceFor(item) {
+        if (!item || !item.title || !window.AppBookmarks) {
             return null;
         }
 
@@ -4060,6 +4194,22 @@
         }
 
         activateTab(tab.id);
+    }
+
+    function openChronoNode(sourceId, url, season, episode) {
+        const target = Number(episode) || 0;
+        if (target > 0 && window.PlayerView &&
+            typeof window.PlayerView.setSharedResume === 'function') {
+            window.PlayerView.setSharedResume({
+                sourceId: sourceId,
+                detailUrl: url,
+                voice: '',
+                season: Number(season) || 1,
+                episode: target
+            });
+        }
+
+        openSeasonInCurrentTab(sourceId, url);
     }
 
     function activeTab() {
@@ -4819,7 +4969,79 @@
         });
 
         if (el.chronoRail) {
+            let chronoDrag = null;
+            let chronoDragMoved = false;
+
+            el.chronoRail.addEventListener('pointerdown', (event) => {
+                if (event.button !== 0 || event.pointerType === 'touch') {
+                    return;
+                }
+
+                chronoDragMoved = false;
+                chronoDrag = {
+                    id: event.pointerId,
+                    x: event.clientX,
+                    left: el.chronoRail.scrollLeft,
+                    moved: false
+                };
+            });
+
+            el.chronoRail.addEventListener('pointermove', (event) => {
+                if (!chronoDrag || event.pointerId !== chronoDrag.id) {
+                    return;
+                }
+
+                const dx = event.clientX - chronoDrag.x;
+                if (!chronoDrag.moved && Math.abs(dx) < 4) {
+                    return;
+                }
+
+                chronoDrag.moved = true;
+                chronoDragMoved = true;
+                el.chronoRail.classList.add('is-dragging');
+
+                if (!el.chronoRail.hasPointerCapture(event.pointerId)) {
+                    try {
+                        el.chronoRail.setPointerCapture(event.pointerId);
+                    } catch (error) {
+                        /* noop */
+                    }
+                }
+
+                el.chronoRail.scrollLeft = chronoDrag.left - dx;
+                event.preventDefault();
+            });
+
+            const endDrag = (event) => {
+                if (!chronoDrag || event.pointerId !== chronoDrag.id) {
+                    return;
+                }
+
+                const moved = chronoDrag.moved;
+                chronoDrag = null;
+                el.chronoRail.classList.remove('is-dragging');
+
+                try {
+                    el.chronoRail.releasePointerCapture(event.pointerId);
+                } catch (error) {
+                    /* noop */
+                }
+
+                if (moved) {
+                    chronoDragMoved = true;
+                }
+            };
+
+            el.chronoRail.addEventListener('pointerup', endDrag);
+            el.chronoRail.addEventListener('pointercancel', endDrag);
+
             el.chronoRail.addEventListener('click', (event) => {
+                if (chronoDragMoved) {
+                    chronoDragMoved = false;
+                    event.preventDefault();
+                    return;
+                }
+
                 const target = event.target.closest('[data-chrono-open]');
                 if (!target) {
                     return;
@@ -4828,7 +5050,12 @@
                 const sourceId = target.getAttribute('data-source');
                 const url = target.getAttribute('data-url');
                 if (sourceId && url) {
-                    openSeasonInCurrentTab(sourceId, url);
+                    openChronoNode(
+                        sourceId,
+                        url,
+                        target.getAttribute('data-season'),
+                        target.getAttribute('data-episode')
+                    );
                 }
             });
         }
