@@ -26,7 +26,11 @@
     'use strict';
 
     const APP_ID = 'animeagg-party-v1';
-    const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+    const BROKERS = [
+        'wss://broker.hivemq.com:8884/mqtt',
+        'wss://broker.emqx.io:8084/mqtt',
+        'wss://test.mosquitto.org:8081/mqtt'
+    ];
     const TOPIC_PREFIX = 'animeagg/party/v1/';
     const HEARTBEAT_MS = 5000;
     const CONNECT_TIMEOUT_MS = 20000;
@@ -67,7 +71,8 @@
         ]
     };
 
-    let client = null;
+    let clients = new Map();
+    let brokerIndex = 0;
     let role = '';
     let roomId = '';
     let hostId = '';
@@ -553,20 +558,17 @@
     }
 
     function destroySignalClient() {
-        if (!client) {
-            return;
-        }
-
-        try {
-            client.end(true);
-        } catch (error) {
-            /* noop */
-        }
-
-        client = null;
+        clients.forEach((entry) => {
+            try {
+                entry.end(true);
+            } catch (error) {
+                /* noop */
+            }
+        });
+        clients.clear();
     }
 
-    function connectSignal(room) {
+    function connectSignal(room, brokerUrl) {
         return new Promise((resolve, reject) => {
             if (!window.mqtt || !window.mqtt.connect) {
                 reject(new Error('MQTT-клиент не загружен'));
@@ -578,7 +580,7 @@
             let instance;
 
             try {
-                instance = window.mqtt.connect(BROKER, {
+                instance = window.mqtt.connect(brokerUrl, {
                     clientId: 'animeagg_' + randomId(18),
                     clean: true,
                     reconnectPeriod: 3000,
@@ -619,6 +621,7 @@
 
             instance.on('error', (error) => {
                 if (done) {
+                    /* reconnect handled by mqtt.js */
                     return;
                 }
 
@@ -630,15 +633,17 @@
     }
 
     function publish(message) {
-        if (!client || !topic) {
+        if (!topic) {
             return;
         }
 
-        try {
-            client.publish(topic, JSON.stringify(message), { qos: 1 });
-        } catch (error) {
-            /* noop */
-        }
+        clients.forEach((entry) => {
+            try {
+                entry.publish(topic, JSON.stringify(message), { qos: 1 });
+            } catch (error) {
+                /* noop */
+            }
+        });
     }
 
     function rememberSignal(id) {
@@ -1087,10 +1092,11 @@
         connectTimer = setTimeout(() => {
             if (!active) {
                 setStatus(recovering
-                    ? 'Новый хост не отвечает. Пробуем другого участника…'
-                    : 'Владелец комнаты не ответил. Проверьте ссылку и сеть.');
+                    ? 'Новый хост не отвечает. Пробуем другой канал…'
+                    : 'Комната не отвечает. Пробуем резервный сигнальный сервер…');
+                tryNextBroker();
             }
-        }, CONNECT_TIMEOUT_MS + 10000);
+        }, 15000);
     }
 
     function stopJoinRetry() {
@@ -1440,6 +1446,69 @@
         startJoinRetry();
     }
 
+    function attachSignal(url, instance) {
+        clients.set(url, instance);
+        instance.on('message', onMqttMessage);
+        instance.on('offline', () => setStatus('Сигнальный сервер недоступен, переподключаемся…'));
+        instance.on('close', () => {
+            clients.delete(url);
+
+            if (role === 'guest' && !active) {
+                tryNextBroker();
+            } else if (role) {
+                setStatus('Сигнальное соединение закрыто.');
+            }
+        });
+    }
+
+    async function tryNextBroker() {
+        if (role !== 'guest' || active) {
+            return;
+        }
+
+        stopJoinRetry();
+        const current = clients.get(BROKERS[brokerIndex]);
+        if (current) {
+            try {
+                current.end(true);
+            } catch (error) {
+                /* noop */
+            }
+            clients.delete(BROKERS[brokerIndex]);
+        }
+
+        brokerIndex += 1;
+        if (brokerIndex >= BROKERS.length) {
+            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
+            return;
+        }
+
+        try {
+            const instance = await connectSignal(roomId, BROKERS[brokerIndex]);
+            attachSignal(BROKERS[brokerIndex], instance);
+            startJoinRetry();
+        } catch (error) {
+            tryNextBroker();
+        }
+    }
+
+    async function connectGuestBroker() {
+        if (brokerIndex >= BROKERS.length) {
+            role = '';
+            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
+            return false;
+        }
+
+        try {
+            const instance = await connectSignal(roomId, BROKERS[brokerIndex]);
+            attachSignal(BROKERS[brokerIndex], instance);
+            return true;
+        } catch (error) {
+            brokerIndex += 1;
+            return connectGuestBroker();
+        }
+    }
+
     async function createRoom() {
         if (role === 'host' && active && link) {
             showModal(true);
@@ -1483,18 +1552,38 @@
             return '';
         }
 
-        try {
-            client = await connectSignal(roomId);
-        } catch (error) {
+        clients = new Map();
+        brokerIndex = 0;
+        let connected = false;
+
+        for (let index = 0; index < BROKERS.length; index += 1) {
+            try {
+                const instance = await connectSignal(roomId, BROKERS[index]);
+                brokerIndex = index;
+                attachSignal(BROKERS[index], instance);
+                connected = true;
+                break;
+            } catch (error) {
+                /* try next broker */
+            }
+        }
+
+        if (!connected) {
             role = '';
-            setStatus('Не удалось подключиться к сигнальному серверу: ' +
-                (error && error.message ? error.message : 'ошибка сети'));
+            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
             return '';
         }
 
-        client.on('message', onMqttMessage);
-        client.on('offline', () => setStatus('Сигнальный сервер недоступен, переподключаемся…'));
-        client.on('close', () => setStatus('Сигнальное соединение закрыто.'));
+        // Остальные брокеры — резерв для гостей с другим сетевым доступом.
+        BROKERS.forEach((url, index) => {
+            if (clients.has(url)) {
+                return;
+            }
+
+            connectSignal(roomId, url).then((instance) => {
+                attachSignal(url, instance);
+            }).catch(() => {});
+        });
 
         const state = playerState();
         if (!state || !state.detailUrl) {
@@ -1568,18 +1657,12 @@
             return;
         }
 
-        try {
-            client = await connectSignal(roomId);
-        } catch (error) {
-            role = '';
-            setStatus('Не удалось подключиться к сигнальному серверу: ' +
-                (error && error.message ? error.message : 'ошибка сети'));
+        clients = new Map();
+        brokerIndex = 0;
+
+        if (!await connectGuestBroker()) {
             return;
         }
-
-        client.on('message', onMqttMessage);
-        client.on('offline', () => setStatus('Сигнальный сервер недоступен, переподключаемся…'));
-        client.on('close', () => setStatus('Сигнальное соединение закрыто.'));
 
         active = false;
         startJoinRetry();
