@@ -494,9 +494,11 @@
 
     function publishRelay(to, payload) {
         if (!signalKey || !to || !roomId) {
+            partyLog('relay.skip', { to: to, op: payload && payload.op });
             return Promise.resolve();
         }
 
+        partyLog('relay.send', { to: to, op: payload && payload.op });
         return encryptSignal(payload).then((envelope) => {
             publish({
                 t: 'relay',
@@ -507,7 +509,9 @@
                 iv: envelope.iv,
                 d: envelope.data
             });
-        }).catch(() => {});
+        }).catch((error) => {
+            partyLog('relay.send-error', { to: to, error: String(error) });
+        });
     }
 
     function startRelayFallback() {
@@ -1455,6 +1459,12 @@
             return;
         }
 
+        partyLog('relay.receive', {
+            from: message.from,
+            to: message.to,
+            op: payload.op
+        });
+
         if (role === 'host') {
             const from = text(message.from, 80);
             if (!from || from === myId) {
@@ -1864,11 +1874,20 @@
     function attachSignal(url, instance) {
         clients.set(url, instance);
         instance.on('message', onMqttMessage);
+        instance.on('connect', () => {
+            clients.set(url, instance);
+            partyLog('mqtt.reconnect', { url: url });
+        });
         instance.on('offline', () => setStatus('Сигнальный сервер недоступен, переподключаемся…'));
         instance.on('close', () => {
-            clients.delete(url);
+            if (clients.get(url) !== instance) {
+                return;
+            }
 
-            if (role === 'guest' && !active) {
+            // MQTT.js переподключает тот же instance сам. Не выбрасываем
+            // его из clients, иначе после реконнекта relay-ответы уходят
+            // в пустоту.
+            if (role === 'guest' && !active && !relayActive) {
                 tryNextBroker();
             } else if (role) {
                 setStatus('Сигнальное соединение закрыто.');

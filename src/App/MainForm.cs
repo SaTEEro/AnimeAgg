@@ -221,6 +221,8 @@ namespace AnimeAgg.App
 
         private async void OnFormLoad(object sender, EventArgs e)
         {
+            ResetPartyLog();
+
             if (string.IsNullOrWhiteSpace(CapturePath))
             {
                 ProtocolRegistration.Register(ShareLink.Scheme);
@@ -1422,6 +1424,25 @@ namespace AnimeAgg.App
             });
         }
 
+        private static void ResetPartyLog()
+        {
+            try
+            {
+                var path = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "AnimeAgg",
+                    "party.log");
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // диагностический лог не должен ломать приложение
+            }
+        }
+
         private static void AppendPartyLog(string message)
         {
             try
@@ -1432,6 +1453,12 @@ namespace AnimeAgg.App
                 Directory.CreateDirectory(directory);
 
                 var path = Path.Combine(directory, "party.log");
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 2L * 1024 * 1024)
+                {
+                    File.Delete(path);
+                }
+
                 File.AppendAllText(
                     path,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " +
