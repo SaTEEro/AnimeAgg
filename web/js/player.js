@@ -62,6 +62,11 @@
     let previewHoverTime = 0;
     let cacheLookup = null;
     let cacheLookupRequest = 0;
+    let partyApplying = false;
+    let partySuppressUntil = 0;
+    let pendingPartyState = null;
+    let partyTarget = null;
+    let partySeek = 0;
 
     function getPreferredVoice() {
         try {
@@ -1028,7 +1033,243 @@
         showSpinner(true);
         hideError();
         el.video.pause();
-        Bridge.send('player.sources', { vkId: vkId });
+        Bridge.send('player.sources', {
+            vkId: vkId,
+            voiceKey: vkId,
+            season: currentSeason,
+            episode: currentEpisode
+        });
+    }
+
+    /* ------------------------- Совместный просмотр ------------------------- */
+
+    function partyTitleKey(value) {
+        return String(value || '')
+            .toLowerCase()
+            .replace(/ё/g, 'е')
+            .replace(/[^a-zа-я0-9]+/gi, ' ')
+            .trim();
+    }
+
+    function partyStateMatchesInfo(state) {
+        if (!info || !state) {
+            return false;
+        }
+
+        const urlA = String(info.siteUrl || '');
+        const urlB = String(state.detailUrl || '');
+        if (urlA && urlB && urlA === urlB) {
+            return true;
+        }
+
+        const titleA = partyTitleKey(info.title || (request && request.item && request.item.title));
+        const titleB = partyTitleKey(state.title || (state.item && state.item.title));
+        return !!(titleA && titleB && titleA === titleB);
+    }
+
+    function partyCanSend() {
+        return !partyApplying &&
+            Date.now() > partySuppressUntil &&
+            window.Party &&
+            typeof window.Party.isActive === 'function' &&
+            window.Party.isActive();
+    }
+
+    function partySendControl(control) {
+        if (partyCanSend() && window.Party && window.Party.sendControl) {
+            window.Party.sendControl(control);
+        }
+    }
+
+    function partySendState() {
+        if (partyCanSend() && window.Party && window.Party.sendState) {
+            window.Party.sendState();
+        }
+    }
+
+    function getPartyState() {
+        if (!info || !el || !el.video) {
+            return null;
+        }
+
+        return {
+            sourceId: info.sourceId || (request && request.sourceId) || '',
+            detailUrl: info.siteUrl || (request && request.detailUrl) || '',
+            item: request && request.item ? request.item : null,
+            title: info.title || (request && request.item && request.item.title) || '',
+            season: currentSeason,
+            episode: currentEpisode,
+            voiceKey: currentVkId || '',
+            voice: currentVoice || titleVoice || '',
+            time: Number(el.video.currentTime) || 0,
+            paused: !!el.video.paused,
+            quality: currentQuality ? Number(currentQuality.height) || 0 : 0
+        };
+    }
+
+    function applyPartyTargetNow() {
+        const target = partyTarget;
+        partyTarget = null;
+        if (!target || !el || !el.video) {
+            return;
+        }
+
+        const video = el.video;
+
+        if (target.quality && qualities.length > 0 &&
+            (!currentQuality || Number(currentQuality.height) !== Number(target.quality))) {
+            const quality = qualities.find((item) => Number(item.height) === Number(target.quality));
+            if (quality) {
+                partyTarget = { time: target.time, paused: target.paused, quality: 0 };
+                selectQualityOption(quality.height);
+                el.qualitySelect.value = String(quality.height);
+                el.qualitySelect.dispatchEvent(new Event('change', { bubbles: true }));
+                return;
+            }
+        }
+
+        if (target.time > 0 && Math.abs((video.currentTime || 0) - target.time) > 1.2) {
+            try {
+                video.currentTime = target.time;
+            } catch (error) {
+                /* noop */
+            }
+        }
+
+        if (target.paused) {
+            video.pause();
+        } else {
+            const promise = video.play();
+            if (promise && typeof promise.catch === 'function') {
+                promise.catch(() => {});
+            }
+        }
+
+        partySuppressUntil = Date.now() + 1800;
+    }
+
+    function applyPartyState(state) {
+        if (!state) {
+            return false;
+        }
+
+        pendingPartyState = state;
+
+        if (!partyStateMatchesInfo(state)) {
+            return false;
+        }
+
+        pendingPartyState = null;
+
+        const targetSeason = Number(state.season) || currentSeason;
+        const targetEpisode = Number(state.episode) || currentEpisode;
+        const group = info.episodes.find((item) =>
+            Number(item.season) === Number(targetSeason) &&
+            Number(item.episode) === Number(targetEpisode));
+
+        const wantedVoice = group
+            ? (group.voices.find((item) => item.vkId === state.voiceKey) ||
+                group.voices.find((item) =>
+                    item.studio === state.voice || item.label === state.voice) ||
+                group.voices[0])
+            : null;
+
+        const voiceKey = wantedVoice ? wantedVoice.vkId : String(state.voiceKey || '');
+        const episodeChanged = targetSeason !== currentSeason || targetEpisode !== currentEpisode;
+        const voiceChanged = !!voiceKey && voiceKey !== currentVkId;
+
+        partyApplying = true;
+        partySuppressUntil = Date.now() + 3000;
+
+        try {
+            partyTarget = {
+                time: Math.max(0, Number(state.time) || 0),
+                paused: !!state.paused,
+                quality: Number(state.quality) || 0
+            };
+
+            if (episodeChanged || voiceChanged) {
+                currentSeason = targetSeason;
+                currentEpisode = targetEpisode;
+                titleVoice = (wantedVoice && (wantedVoice.studio || wantedVoice.label)) ||
+                    state.voice || '';
+                currentVoice = titleVoice;
+                if (voiceKey) {
+                    currentVkId = voiceKey;
+                }
+
+                pendingTitleResume = {
+                    s: targetSeason,
+                    e: targetEpisode,
+                    v: voiceKey,
+                    vn: state.voice || titleVoice,
+                    t: partyTarget.time
+                };
+
+                renderSeasons();
+                renderEpisodes();
+                applyEpisode(false);
+            } else {
+                applyPartyTargetNow();
+            }
+        } finally {
+            partyApplying = false;
+        }
+
+        if (window.Party && typeof window.Party.remoteApplied === 'function') {
+            window.Party.remoteApplied();
+        }
+
+        return true;
+    }
+
+    function applyPartyControl(control) {
+        if (!control || !el || !el.video) {
+            return;
+        }
+
+        partyApplying = true;
+        partySuppressUntil = Date.now() + 1800;
+
+        try {
+            const video = el.video;
+            const time = Number(control.time);
+            const hasTime = Number.isFinite(time) && time >= 0;
+
+            if (hasTime) {
+                if (video.readyState >= 1) {
+                    if (Math.abs((video.currentTime || 0) - time) > 0.8) {
+                        try {
+                            video.currentTime = time;
+                        } catch (error) {
+                            /* noop */
+                        }
+                    }
+                } else {
+                    partySeek = time;
+                }
+            }
+
+            if (control.action === 'pause') {
+                video.pause();
+            } else if (control.action === 'play') {
+                const promise = video.play();
+                if (promise && typeof promise.catch === 'function') {
+                    promise.catch(() => {});
+                }
+            } else if (control.action === 'seek') {
+                if (control.paused) {
+                    video.pause();
+                } else {
+                    const promise = video.play();
+                    if (promise && typeof promise.catch === 'function') {
+                        promise.catch(() => {});
+                    }
+                }
+            }
+        } finally {
+            partyApplying = false;
+        }
     }
 
     function applyQualities() {
@@ -1036,6 +1277,14 @@
         // Пользователь может переключить его вручную для текущего потока.
         let selected = qualities.reduce((best, quality) =>
             Number(quality.height) > Number(best.height) ? quality : best, qualities[0]);
+
+        if (partyTarget && partyTarget.quality) {
+            const wanted = qualities.find((quality) =>
+                Number(quality.height) === Number(partyTarget.quality));
+            if (wanted) {
+                selected = wanted;
+            }
+        }
 
         if (!selected) {
             selected = qualities[0];
@@ -1094,19 +1343,38 @@
             return;
         }
 
-        const time = preserveTime ? (pendingTime > 0 ? pendingTime : el.video.currentTime) : 0;
-        pendingTime = 0;
+        const party = partyTarget;
+        partyTarget = null;
 
-        const resume = pendingResume;
-        pendingResume = null;
-        const target = time > 0 ? time : resume && Number.isFinite(resume.t) ? resume.t : 0;
+        let target;
+        let shouldPlay;
 
-        if (resume && time === 0 && target > 0) {
-            toastInfo('Продолжаем с ' + formatTime(target));
+        if (party) {
+            target = Math.max(0, Number(party.time) || 0);
+            shouldPlay = !party.paused;
+            partySuppressUntil = Date.now() + 2500;
+        } else {
+            const time = preserveTime ? (pendingTime > 0 ? pendingTime : el.video.currentTime) : 0;
+            pendingTime = 0;
+
+            const resume = pendingResume;
+            pendingResume = null;
+            target = time > 0 ? time : resume && Number.isFinite(resume.t) ? resume.t : 0;
+
+            if (resume && time === 0 && target > 0) {
+                toastInfo('Продолжаем с ' + formatTime(target));
+            }
+
+            const wasPlaying = !el.video.paused;
+            shouldPlay = pendingAutoplay || wasPlaying;
         }
 
-        const wasPlaying = !el.video.paused;
-        const shouldPlay = pendingAutoplay || wasPlaying;
+        if (partySeek > 0) {
+            target = partySeek;
+            partySeek = 0;
+        }
+
+        pendingTime = 0;
         pendingAutoplay = true;
         playingLocal = false;
 
@@ -1133,6 +1401,10 @@
                 const level = currentQuality ? Number(currentQuality.level) : -1;
                 if (level >= 0 && level < hls.levels.length) {
                     hls.currentLevel = level;
+                }
+
+                if (party) {
+                    partySuppressUntil = Date.now() + 2000;
                 }
 
                 if (target > 0) {
@@ -1176,6 +1448,10 @@
         el.video.load();
 
         const restore = () => {
+            if (party) {
+                partySuppressUntil = Date.now() + 2000;
+            }
+
             if (target > 0) {
                 try {
                     el.video.currentTime = target;
@@ -1257,6 +1533,7 @@
         renderEpisodes();
         applyEpisode(true);
         saveTitleResume(0);
+        partySendState();
     }
 
     function showControls() {
@@ -1306,6 +1583,28 @@
             } else {
                 el.video.pause();
             }
+        });
+
+        el.video.addEventListener('play', () => {
+            partySendControl({
+                action: 'play',
+                time: Number(el.video.currentTime) || 0
+            });
+        });
+
+        el.video.addEventListener('pause', () => {
+            partySendControl({
+                action: 'pause',
+                time: Number(el.video.currentTime) || 0
+            });
+        });
+
+        el.video.addEventListener('seeked', () => {
+            partySendControl({
+                action: 'seek',
+                time: Number(el.video.currentTime) || 0,
+                paused: !!el.video.paused
+            });
         });
 
         el.stage.addEventListener('click', (event) => {
@@ -1438,6 +1737,7 @@
             renderEpisodes();
             applyEpisode(true);
             saveTitleResume(0);
+            partySendState();
         });
 
         el.episodeSelect.addEventListener('change', () => {
@@ -1445,6 +1745,7 @@
             currentEpisode = Number(el.episodeSelect.value);
             applyEpisode(true);
             saveTitleResume(0);
+            partySendState();
         });
 
         el.voiceSelect.addEventListener('change', () => {
@@ -1462,6 +1763,7 @@
                 updateCacheBadge(null);
 
                 requestSources(voice.vkId, false);
+                partySendState();
             }
         });
 
@@ -1487,6 +1789,7 @@
 
             playUrl(quality.url, true);
             startPrefetch(quality);
+            partySendState();
         });
 
         el.video.addEventListener('play', updatePlayButton);
@@ -1759,8 +2062,13 @@
             return;
         }
 
+        const fallbackEpisode = maxEpisodeNumber();
+        const context = (request && request.item) || {
+            episode: fallbackEpisode > 0 ? fallbackEpisode + ' серия' : ''
+        };
+
         el.aboutInfo.innerHTML = meta && window.AppShiki && window.AppShiki.infoHtml
-            ? window.AppShiki.infoHtml(meta)
+            ? window.AppShiki.infoHtml(meta, context)
             : '';
     }
 
@@ -2046,6 +2354,10 @@
             currentEpisode = 1;
             pendingResume = null;
             pendingTitleResume = null;
+            partyTarget = null;
+            partySeek = 0;
+            pendingPartyState = null;
+            partySuppressUntil = 0;
             lastSave = 0;
 
             clearAbout();
@@ -2091,7 +2403,11 @@
             Bridge.send('player.open', {
                 sourceId: request.sourceId,
                 detailUrl: request.detailUrl,
-                coverUrl: request.item ? request.item.coverUrl : ''
+                coverUrl: request.item ? request.item.coverUrl : '',
+                titleSeason: request.item ? (seasonNumberFromTitle(request.item.title) || 0) : 0,
+                sources: (request.sources || [])
+                    .filter((source) => source && source.sourceId && source.url)
+                    .map((source) => ({ sourceId: source.sourceId, url: source.url }))
             });
         },
 
@@ -2235,6 +2551,19 @@
             renderSeasons();
             renderEpisodes();
             applyEpisode(false);
+
+            let openedFromParty = false;
+            if (pendingPartyState && partyStateMatchesInfo(pendingPartyState)) {
+                const state = pendingPartyState;
+                pendingPartyState = null;
+                openedFromParty = applyPartyState(state);
+            }
+
+            if (!openedFromParty && window.Party &&
+                typeof window.Party.isActive === 'function' && window.Party.isActive() &&
+                !(typeof window.Party.isApplyingRemote === 'function' && window.Party.isApplyingRemote())) {
+                partySendState();
+            }
         },
 
         handleSources(message) {
@@ -2245,6 +2574,9 @@
             if (message.embedUrl) {
                 document.body.classList.remove('is-announcement');
                 document.body.classList.add('is-embed');
+                if (message.sourceId) {
+                    info.sourceId = message.sourceId;
+                }
                 el.embedFrame.src = message.embedUrl;
                 el.embedFrame.hidden = false;
                 showSpinner(false);
@@ -2253,8 +2585,15 @@
                 return;
             }
 
+            // Вернулись с встроенного плеера на нативный поток (другая озвучка).
             if (isEmbedMode()) {
-                return;
+                document.body.classList.remove('is-embed');
+                el.embedFrame.hidden = true;
+                el.embedFrame.src = 'about:blank';
+            }
+
+            if (message.sourceId) {
+                info.sourceId = message.sourceId;
             }
 
             qualities = (message.qualities || []).slice();
@@ -2460,6 +2799,18 @@
                 : null;
         },
 
+        getPartyState() {
+            return getPartyState();
+        },
+
+        applyPartyState(state) {
+            return applyPartyState(state);
+        },
+
+        applyPartyControl(control) {
+            applyPartyControl(control);
+        },
+
         seasonNumber(title) {
             return seasonNumberFromTitle(title);
         },
@@ -2507,6 +2858,12 @@
                     Number(data && data.season) || 1,
                     Number(data && data.episode) || 1
                 ];
+
+                if (data && data.partyHost) {
+                    payload.push(String(data.partyHost));
+                    payload.push(String(data.partySecret || ''));
+                    payload.push(String(data.partyRoom || ''));
+                }
 
                 const bytes = new TextEncoder().encode(JSON.stringify(payload));
                 let binary = '';
@@ -2585,7 +2942,10 @@
                     detailUrl: detailUrl,
                     voice: String(data[2] || ''),
                     season: Number(data[3]) || 1,
-                    episode: Number(data[4]) || 1
+                    episode: Number(data[4]) || 1,
+                    partyHost: data[5] ? String(data[5]) : '',
+                    partySecret: data[6] ? String(data[6]) : '',
+                    partyRoom: data[7] ? String(data[7]) : ''
                 };
             } catch (error) {
                 return null;

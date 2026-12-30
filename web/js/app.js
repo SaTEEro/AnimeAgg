@@ -78,6 +78,7 @@
     let currentFiltered = [];
     let virtualRaf = 0;
     let seasonLinkToken = 0;
+    let chronologyToken = 0;
     let seasonFindSeq = 0;
     const seasonFindWaiters = new Map();
     const seasonFindCache = new Map();
@@ -165,6 +166,7 @@
     const SHIKI_KEY = 'animeagg.shiki.v10';
     const SHIKI_DESC_KEY = 'animeagg.shiki.desc.v1';
     const SHIKI_PAGE_KEY = 'animeagg.shiki.pages.v1';
+    const SHIKI_FRANCHISE_KEY = 'animeagg.shiki.franchise.v1';
     const SHIKI_GENRES_KEY = 'animeagg.shiki.genres.v2';
     const SHIKI_TTL = 7 * 24 * 60 * 60 * 1000;
     const SHIKI_GAP = 300;
@@ -184,6 +186,7 @@
         let saveMapTimer = 0;
         let onChange = null;
         let pages = {};
+        let franchises = {};
         let origins = Object.create(null);
         let hints = Object.create(null);
         let years = Object.create(null);
@@ -210,6 +213,12 @@
             pages = JSON.parse(localStorage.getItem(SHIKI_PAGE_KEY) || '{}') || {};
         } catch (error) {
             pages = {};
+        }
+
+        try {
+            franchises = JSON.parse(localStorage.getItem(SHIKI_FRANCHISE_KEY) || '{}') || {};
+        } catch (error) {
+            franchises = {};
         }
 
         function saveMap() {
@@ -247,6 +256,144 @@
             } catch (error) {
                 /* noop */
             }
+        }
+
+        function saveFranchises() {
+            try {
+                const ids = Object.keys(franchises);
+                if (ids.length > 120) {
+                    ids.slice(0, ids.length - 120).forEach((id) => {
+                        delete franchises[id];
+                    });
+                }
+
+                localStorage.setItem(SHIKI_FRANCHISE_KEY, JSON.stringify(franchises));
+            } catch (error) {
+                /* noop */
+            }
+        }
+
+        function entryById(id) {
+            const wanted = String(id || '');
+            if (!wanted) {
+                return null;
+            }
+
+            for (const key in map) {
+                const entry = map[key];
+                if (entry && String(entry.id) === wanted) {
+                    return entry;
+                }
+            }
+
+            return null;
+        }
+
+        function nodeFromAnime(anime) {
+            const aired = String(anime.aired_on || anime.released_on || '');
+            return {
+                id: anime.id,
+                title: anime.russian || anime.name || '',
+                altTitle: anime.name || '',
+                year: Number(aired.slice(0, 4)) || 0,
+                date: aired,
+                kind: anime.kind || '',
+                status: anime.status || '',
+                image: anime.image && anime.image.original
+                    ? 'https://shikimori.io' + anime.image.original
+                    : ''
+            };
+        }
+
+        function nodeFromEntry(entry) {
+            return {
+                id: entry.id,
+                title: entry.russian || entry.name || '',
+                altTitle: entry.name || '',
+                year: Number(String(entry.airedOn || '').slice(0, 4)) || 0,
+                date: entry.airedOn || entry.releasedOn || '',
+                kind: entry.kind || '',
+                status: entry.status || '',
+                image: entry.image || ''
+            };
+        }
+
+        /// Собирает цепочку приквелов/сиквелов вокруг тайтла. «Другие» связи
+        /// (спешлы, адаптации) в хронологию не попадают — только основной сюжет.
+        async function loadFranchise(rootId) {
+            const key = String(rootId || '');
+            if (!key) {
+                return null;
+            }
+
+            const cached = franchises[key];
+            if (cached && Date.now() - (cached.at || 0) < SHIKI_TTL) {
+                return cached;
+            }
+
+            const nodes = new Map();
+            const edges = [];
+            const seen = new Set([key]);
+            const queue = [key];
+
+            const rootEntry = entryById(key);
+            if (rootEntry) {
+                nodes.set(key, nodeFromEntry(rootEntry));
+            }
+
+            let guard = 0;
+            while (queue.length > 0 && nodes.size < 40 && guard < 60) {
+                guard += 1;
+                const id = queue.shift();
+                let related = [];
+
+                try {
+                    related = await getJson(SHIKI_API + '/animes/' + id + '/related');
+                } catch (error) {
+                    related = [];
+                }
+
+                (related || []).forEach((link) => {
+                    const anime = link && link.anime;
+                    if (!anime || !anime.id) {
+                        return;
+                    }
+
+                    const other = String(anime.id);
+                    const relation = normalize(link.relation_russian || link.relation || '');
+                    const isSequel = relation.indexOf('sequel') >= 0 ||
+                        relation.indexOf('продолжение') >= 0;
+                    const isPrequel = relation.indexOf('prequel') >= 0 ||
+                        relation.indexOf('предыстория') >= 0;
+
+                    if (!isSequel && !isPrequel) {
+                        return;
+                    }
+
+                    if (!nodes.has(other)) {
+                        nodes.set(other, nodeFromAnime(anime));
+                    }
+
+                    edges.push(isSequel
+                        ? { from: id, to: other }
+                        : { from: other, to: id });
+
+                    if (!seen.has(other) && nodes.size < 40) {
+                        seen.add(other);
+                        queue.push(other);
+                    }
+                });
+            }
+
+            const result = {
+                at: Date.now(),
+                nodes: Array.from(nodes.values()),
+                edges: edges
+            };
+
+            franchises[key] = result;
+            saveFranchises();
+            return result;
         }
 
         function cleanText(text) {
@@ -1347,6 +1494,19 @@
 
             loadPage(title, callback) {
                 loadPageData(title, callback);
+            },
+
+            franchise(title) {
+                const entry = entryFor(title);
+                if (!entry || !entry.id) {
+                    return Promise.resolve(null);
+                }
+
+                return loadFranchise(entry.id).catch(() => null);
+            },
+
+            franchiseById(id) {
+                return loadFranchise(id).catch(() => null);
             },
 
             description(title) {
@@ -2454,9 +2614,38 @@
         return Number(match[3]) + ' ' + month + '. ' + match[4] + ':' + match[5];
     }
 
-    function cardShikiMarkup(meta) {
+    function maxSourceEpisode(item) {
+        if (!item) {
+            return 0;
+        }
+
+        const values = [item.episode];
+        (item.sources || []).forEach((source) => {
+            if (source) {
+                values.push(source.episode);
+            }
+        });
+
+        let max = 0;
+        values.forEach((value) => {
+            const match = String(value || '').match(/(\d{1,4})/);
+            if (match) {
+                max = Math.max(max, Number(match[1]) || 0);
+            }
+        });
+
+        return max;
+    }
+
+    function isOngoingStatus(value) {
+        const text = normalize(value);
+        return text.indexOf('онгоинг') >= 0 ||
+            text.indexOf('ongoing') >= 0 ||
+            text.indexOf('выходит') >= 0;
+    }
+
+    function cardShikiMarkup(meta, item) {
         const kind = SHIKI_KINDS[meta.kind] || '';
-        const status = SHIKI_STATUSES[meta.status] || '';
         const rating = SHIKI_RATINGS[meta.rating] || '';
         const dates = [meta.airedOn, meta.releasedOn].map(shortDate).filter(Boolean);
         const dateText = dates.length === 2
@@ -2465,13 +2654,25 @@
         const genres = (meta.genres || []);
         const themes = (meta.themes || []);
 
-        const aired = meta.status === 'released' && meta.episodes > 0
-            ? meta.episodes
-            : meta.episodesAired;
-        const episodes = aired > 0 && meta.episodes > 0 && aired < meta.episodes
-            ? aired + ' / ' + meta.episodes
-            : (meta.episodes > 0 ? String(meta.episodes) : (aired > 0 ? String(aired) : ''));
-        const nextEpisode = meta.status === 'ongoing' ? shortDateTime(meta.nextEpisodeAt) : '';
+        // Источник может уже отдать серию, которую Shikimori ещё не отметил
+        // вышедшей. Показываем большее из двух, чтобы «10 серия» на постере
+        // не спорила с «9 / 10» в инфоблоке.
+        const sourceEpisode = maxSourceEpisode(item);
+        const aired = Math.max(
+            meta.status === 'released' && meta.episodes > 0 ? meta.episodes : (Number(meta.episodesAired) || 0),
+            sourceEpisode
+        );
+        const total = Math.max(Number(meta.episodes) || 0, aired);
+        const episodes = total > 0
+            ? (aired > 0 && aired < total ? aired + ' / ' + total : String(total))
+            : (aired > 0 ? String(aired) : '');
+
+        const allAired = Number(meta.episodes) > 0 && aired >= Number(meta.episodes);
+        const statusKey = allAired && meta.status === 'ongoing' ? 'released' : meta.status;
+        const status = SHIKI_STATUSES[statusKey] || '';
+        const nextEpisode = meta.status === 'ongoing' && !allAired
+            ? shortDateTime(meta.nextEpisodeAt)
+            : '';
 
         const row = (label, value) => value
             ? '<div class="card__shiki-row"><span class="shiki-label">' + label + ':</span> ' + value + '</div>'
@@ -2483,7 +2684,7 @@
             row('Следующий эпизод', escapeHtml(nextEpisode)) +
             row('Длительность эпизода', meta.duration > 0 ? meta.duration + ' мин.' : '') +
             row('Статус', (status
-                ? '<span class="shiki-status shiki-status--' + escapeHtml(meta.status) + '">' +
+                ? '<span class="shiki-status shiki-status--' + escapeHtml(statusKey) + '">' +
                     escapeHtml(status) + '</span>'
                 : '') +
                 (dateText ? '<span class="shiki-dates">' + escapeHtml(dateText) + '</span>' : '')) +
@@ -2590,63 +2791,36 @@
         // «Новинка» — недавно вышла новая серия (закладки считают её при сборке списка).
         const isNew = isNewItem(item);
 
+        // Если источник уже отдал все серии, а Shikimori ещё держит «онгоинг»,
+        // показываем статус завершённого тайтла — иначе бейдж «10 серия»
+        // спорит с «Онгоинг» на постере.
+        const sourceMax = maxSourceEpisode(item);
+        const shikiAired = shiki && shiki.status === 'released'
+            ? Number(shiki.episodes) || 0
+            : (shiki ? Number(shiki.episodesAired) || 0 : 0);
+        const finished = !!(shiki && Number(shiki.episodes) > 0 &&
+            Math.max(shikiAired, sourceMax) >= Number(shiki.episodes));
+        const displayStatus = finished && isOngoingStatus(item.status) ? 'Завершён' : item.status;
+
+        const itemEpisodeMatch = String(item.episode || '').match(/(\d{1,4})/);
+        const itemEpisode = itemEpisodeMatch ? Number(itemEpisodeMatch[1]) || 0 : 0;
+        const latestEpisode = Math.max(itemEpisode, shikiAired, sourceMax);
+        const serialKind = !shiki || ['tv', 'ona', 'ova', 'tv_special', 'special'].indexOf(shiki.kind) >= 0;
+        const episodeLabel = !announcement && serialKind && latestEpisode > 0
+            ? latestEpisode + ' серия'
+            : (item.episode || '');
+
         const badges = [];
-        if (item.status && !announcement) {
-            badges.push('<span class="card__badge card__badge--status" data-status="' + escapeHtml(item.status) + '">' +
-                escapeHtml(item.status) + '</span>');
+        if (displayStatus && !announcement) {
+            badges.push('<span class="card__badge card__badge--status" data-status="' + escapeHtml(displayStatus) + '">' +
+                escapeHtml(displayStatus) + '</span>');
         }
 
-        if (item.episode) {
-            badges.push('<span class="card__badge card__badge--ep">' + escapeHtml(item.episode) + '</span>');
+        if (episodeLabel) {
+            badges.push('<span class="card__badge card__badge--ep">' + escapeHtml(episodeLabel) + '</span>');
         }
 
-        if (item.sources.length > 1) {
-            badges.push('<span class="card__dupes" title="Найдено в ' + item.sources.length + ' ' +
-                pluralize(item.sources.length, 'источнике', 'источниках', 'источниках') + '">' +
-                item.sources.length + '</span>');
-        }
-
-        const sourceButton = (source) => {
-            const title = source.sourceName + (source.episode ? ' · ' + source.episode : '');
-            return '<button class="src" type="button" data-action="open" data-explicit="1" data-source="' +
-                escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) + '" title="' +
-                escapeHtml(title) + '">' +
-                '<span class="src__dot"></span>' +
-                '<span class="src__name">' + escapeHtml(source.sourceName) + '</span>' +
-                '</button>';
-        };
-
-        let sources = '';
-        if (item.sources.length > 1) {
-            const menuItems = item.sources.map((source) => {
-                const title = source.sourceName + (source.episode ? ' · ' + source.episode : '');
-                return '<button class="src-menu__item" type="button" role="menuitem" data-action="open" data-explicit="1" data-source="' +
-                    escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) + '" title="' +
-                    escapeHtml(title) + '">' +
-                    '<span class="src__dot"></span>' +
-                    '<span class="src-menu__text">' +
-                    '<span class="src-menu__name">' + escapeHtml(source.sourceName) + '</span>' +
-                    (source.episode
-                        ? '<span class="src-menu__ep">' + escapeHtml(source.episode) + '</span>'
-                        : '') +
-                    '</span>' +
-                    '</button>';
-            }).join('');
-
-            sources = '<div class="src-group">' +
-                '<button class="src src--group" type="button" data-action="sources" aria-haspopup="true" aria-expanded="false" title="Показать источники">' +
-                '<span class="src__dot"></span>' +
-                '<span class="src__name">Источники: ' + item.sources.length + '</span>' +
-                '<svg class="src__chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.4 9.3 12 13.9l4.6-4.6 1.4 1.4-6 6-6-6 1.4-1.4Z"/></svg>' +
-                '</button>' +
-                '<div class="src-menu" role="menu">' + menuItems + '</div>' +
-                '</div>';
-        } else if (item.sources.length === 1) {
-            sources = sourceButton(item.sources[0]);
-        }
-
-        const meta = [item.year, item.season, item.sources.length > 1 ? item.sources.length + ' ' +
-        pluralize(item.sources.length, 'источник', 'источника', 'источников') : '']
+        const meta = [item.year, item.season]
             .filter(Boolean)
             .map((part) => '<span>' + escapeHtml(part) + '</span>')
             .join('');
@@ -2674,8 +2848,7 @@
             '<h3 class="card__title" data-action="open" data-source="' + escapeHtml(primary.sourceId || '') +
             '" data-url="' + escapeHtml(primary.url || '') + '">' + escapeHtml(item.title) + '</h3>' +
             (meta && !shiki ? '<div class="card__meta">' + meta + '</div>' : '') +
-            (shiki ? cardShikiMarkup(shiki) : '') +
-            '<div class="card__sources">' + sources + '</div>' +
+            (shiki ? cardShikiMarkup(shiki, item) : '') +
             '</div>';
     }
 
@@ -3301,8 +3474,372 @@
         }
     }
 
-    function savedSourceFor(item) {
-        if (!item || !item.title || !window.AppBookmarks) {
+    /* ------------------------- Хронология франшизы ------------------------- */
+
+    const CHRONO_KIND_RANK = { tv: 5, ona: 4, ova: 3, movie: 2, special: 1, music: 0 };
+
+    function chronoKindLabel(kind) {
+        const labels = {
+            tv: 'ТВ Сериал',
+            movie: 'Фильм',
+            ova: 'OVA',
+            ona: 'ONA',
+            special: 'Спешл',
+            music: 'Клип',
+            tv_special: 'ТВ Спешл'
+        };
+
+        return labels[kind] || kind || '';
+    }
+
+    function chronoCompare(a, b) {
+        const ya = Number(a.year) || 9999;
+        const yb = Number(b.year) || 9999;
+        if (ya !== yb) {
+            return ya - yb;
+        }
+
+        const da = String(a.date || '');
+        const db = String(b.date || '');
+        if (da && db && da !== db) {
+            return da < db ? -1 : 1;
+        }
+
+        const ka = CHRONO_KIND_RANK[a.kind] || 0;
+        const kb = CHRONO_KIND_RANK[b.kind] || 0;
+        if (ka !== kb) {
+            return kb - ka;
+        }
+
+        return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
+    }
+
+    /// Топологический порядок: приквел всегда раньше сиквела.
+    /// Среди свободных узлов — сначала более ранний год.
+    function chronoOrder(nodes, edges) {
+        const list = (nodes || []).slice();
+        const byId = new Map();
+        const indegree = new Map();
+        const next = new Map();
+
+        list.forEach((node) => {
+            const id = String(node.id);
+            byId.set(id, node);
+            indegree.set(id, 0);
+            next.set(id, []);
+        });
+
+        const seenEdges = new Set();
+        (edges || []).forEach((edge) => {
+            const from = String(edge.from);
+            const to = String(edge.to);
+            if (from === to || !byId.has(from) || !byId.has(to)) {
+                return;
+            }
+
+            const key = from + '>' + to;
+            if (seenEdges.has(key)) {
+                return;
+            }
+
+            seenEdges.add(key);
+            next.get(from).push(to);
+            indegree.set(to, indegree.get(to) + 1);
+        });
+
+        const ready = list.filter((node) => indegree.get(String(node.id)) === 0).sort(chronoCompare);
+        const result = [];
+
+        while (ready.length > 0) {
+            const node = ready.shift();
+            result.push(node);
+
+            next.get(String(node.id)).forEach((to) => {
+                const value = indegree.get(to) - 1;
+                indegree.set(to, value);
+                if (value === 0 && byId.has(to)) {
+                    ready.push(byId.get(to));
+                    ready.sort(chronoCompare);
+                }
+            });
+        }
+
+        if (result.length < list.length) {
+            // Цикл или битая связь: остаток просто по году.
+            const used = new Set(result.map((node) => String(node.id)));
+            list.filter((node) => !used.has(String(node.id)))
+                .sort(chronoCompare)
+                .forEach((node) => result.push(node));
+        }
+
+        return result;
+    }
+
+    function chronoNumbers(value) {
+        return normalize(value)
+            .split(' ')
+            .filter((part) => /^\d{1,2}$/.test(part))
+            .sort()
+            .join(',');
+    }
+
+    function chronoFindCard(node, cards) {
+        const targets = [node.title, node.altTitle]
+            .filter(Boolean)
+            .map(normalize)
+            .filter(Boolean);
+
+        if (targets.length === 0) {
+            return null;
+        }
+
+        const nodeYear = Number(node.year) || 0;
+        let best = null;
+        let bestScore = 0;
+
+        (cards || []).forEach((card) => {
+            if (!card || !card.title || !Array.isArray(card.sources) || card.sources.length === 0) {
+                return;
+            }
+
+            const key = normalize(card.title);
+            if (!key) {
+                return;
+            }
+
+            const keyNumbers = chronoNumbers(card.title);
+            const cardYear = Number(card.year) || 0;
+            targets.forEach((target) => {
+                // «Ванпанчмен 3» и «Ванпанчмен 3. Часть 2» — разные тайтлы,
+                // даже если один заголовок является подстрокой другого.
+                if (chronoNumbers(target) !== keyNumbers) {
+                    return;
+                }
+
+                let score = key === target ? 1 : window.AppShiki.similarity(key, target);
+                if (nodeYear && cardYear) {
+                    if (cardYear === nodeYear) {
+                        score += 0.08;
+                    } else if (Math.abs(cardYear - nodeYear) <= 1) {
+                        score += 0.04;
+                    } else if (Math.abs(cardYear - nodeYear) > 3) {
+                        score -= 0.12;
+                    }
+                }
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = card;
+                }
+            });
+        });
+
+        return bestScore >= 0.84 ? best : null;
+    }
+
+    function chronoPickSource(card) {
+        const list = ((card && card.sources) || []).filter((source) =>
+            source && source.url && source.sourceId);
+        if (list.length === 0) {
+            return null;
+        }
+
+        const playing = list.filter((source) => normalize(source.status) !== 'анонс');
+        const pool = playing.length > 0 ? playing : list;
+        return pool.slice().sort((a, b) => sourceScore(b) - sourceScore(a))[0] || null;
+    }
+
+    function clearChronology() {
+        if (el && el.chrono) {
+            el.chrono.hidden = true;
+        }
+
+        if (el && el.chronoRail) {
+            el.chronoRail.innerHTML = '';
+        }
+    }
+
+    function resetChronology() {
+        chronologyToken += 1;
+        clearChronology();
+    }
+
+    function chronoMarkupItem(node, index, currentId) {
+        const id = String(node.id);
+        const current = id === String(currentId);
+        const source = chronoPickSource(node.card);
+        const available = !!source;
+        const title = node.title || node.altTitle || 'Без названия';
+        const cover = (node.card && node.card.coverUrl) || node.image || PLACEHOLDER;
+        const meta = [node.year || '', chronoKindLabel(node.kind)].filter(Boolean).join(' · ');
+
+        const state = current
+            ? '<span class="chrono__state">Вы здесь</span>'
+            : (!available
+                ? '<span class="chrono__state chrono__state--missing">На поддерживаемых источниках не найдено</span>'
+                : '');
+
+        const body = '' +
+            '<span class="chrono__year">' + escapeHtml(node.year || '') + '</span>' +
+            '<span class="chrono__track"><span class="chrono__dot">' + (index + 1) + '</span></span>' +
+            '<span class="chrono__poster"><img src="' + escapeHtml(cover) + '" alt="' +
+            escapeHtml(title) + '" loading="lazy" decoding="async"></span>' +
+            '<span class="chrono__name">' + escapeHtml(title) + '</span>' +
+            (meta ? '<span class="chrono__meta">' + escapeHtml(meta) + '</span>' : '') +
+            state;
+
+        const classes = 'chrono__item' + (current ? ' is-current' : '') +
+            (!available ? ' is-missing' : '');
+
+        if (current) {
+            return '<div class="' + classes + '" aria-current="true">' + body + '</div>';
+        }
+
+        if (!available) {
+            return '<div class="' + classes + '" title="На поддерживаемых источниках не найдено">' +
+                body + '</div>';
+        }
+
+        return '<button class="' + classes + '" type="button" data-chrono-open="1" data-source="' +
+            escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) +
+            '" title="Открыть: ' + escapeHtml(title) + '">' + body + '</button>';
+    }
+
+    function renderChronology(nodes, currentId) {
+        if (!el || !el.chrono || !el.chronoRail) {
+            return;
+        }
+
+        el.chrono.hidden = false;
+        if (el.chronoCount) {
+            el.chronoCount.textContent = nodes.length + ' ' +
+                pluralize(nodes.length, 'тайтл', 'тайтла', 'тайтлов');
+        }
+
+        el.chronoRail.innerHTML = nodes
+            .map((node, index) => chronoMarkupItem(node, index, currentId))
+            .join('');
+    }
+
+    async function resolveChronologyCards(nodes, currentId, token) {
+        const cards = loadedCards();
+        nodes.forEach((node) => {
+            node.card = chronoFindCard(node, cards);
+        });
+
+        if (token !== chronologyToken) {
+            return;
+        }
+
+        renderChronology(nodes, currentId);
+
+        const missing = nodes.filter((node) => !node.card);
+        const started = Date.now();
+        let searched = 0;
+
+        for (const node of missing) {
+            if (token !== chronologyToken || Date.now() - started > 25000 || searched >= 12) {
+                break;
+            }
+
+            searched += 1;
+            const queries = [node.title, node.altTitle]
+                .filter(Boolean)
+                .filter((value, index, list) => list.indexOf(value) === index);
+
+            for (const query of queries) {
+                if (token !== chronologyToken) {
+                    return;
+                }
+
+                let found = [];
+                try {
+                    found = await findCardsByQuery(query);
+                } catch (error) {
+                    found = [];
+                }
+
+                if (token !== chronologyToken) {
+                    return;
+                }
+
+                node.card = chronoFindCard(node, found) ||
+                    chronoFindCard(node, loadedCards());
+
+                if (node.card) {
+                    break;
+                }
+            }
+
+            renderChronology(nodes, currentId);
+        }
+    }
+
+    async function loadChronology(message) {
+        const token = ++chronologyToken;
+        const title = (message && message.title) || '';
+        const item = state.currentItem || null;
+        const shikiTitle = title || (item && item.title) || '';
+
+        if (!shikiTitle || !window.AppShiki) {
+            clearChronology();
+            return;
+        }
+
+        // Показываем блок сразу, чтобы не дёргался интерфейс.
+        if (el && el.chrono && el.chronoRail) {
+            el.chrono.hidden = false;
+            if (el.chronoCount) {
+                el.chronoCount.textContent = 'Загрузка…';
+            }
+
+            el.chronoRail.innerHTML =
+                '<div class="chrono__empty">Строим хронологию по связям Shikimori…</div>';
+        }
+
+        const sources = (activeTab() && activeTab().request && activeTab().request.sources) || [];
+        window.AppShiki.ensure([item || { title: shikiTitle, sources: sources }], true);
+
+        let entry = null;
+        for (let attempt = 0; attempt < 16; attempt++) {
+            entry = window.AppShiki.get(shikiTitle) ||
+                (item ? window.AppShiki.get(item.title) : null);
+
+            if (entry && entry.id) {
+                break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            if (token !== chronologyToken) {
+                return;
+            }
+        }
+
+        if (!entry || !entry.id) {
+            clearChronology();
+            return;
+        }
+
+        const graph = await window.AppShiki.franchiseById(entry.id);
+        if (token !== chronologyToken) {
+            return;
+        }
+
+        if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
+            clearChronology();
+            return;
+        }
+
+        const nodes = chronoOrder(graph.nodes, graph.edges);
+        if (nodes.length < 2) {
+            clearChronology();
+            return;
+        }
+
+        await resolveChronologyCards(nodes, entry.id, token);
+    }
+
+    function savedSourceFor(item) {        if (!item || !item.title || !window.AppBookmarks) {
             return null;
         }
 
@@ -3615,6 +4152,8 @@
             PlayerView.pause();
         }
 
+        resetChronology();
+
         renderTabs();
         updateMeta();
     }
@@ -3643,6 +4182,7 @@
                 PlayerView.pause();
             }
 
+            resetChronology();
             PlayerView.open(tab.request);
             playerRequest = tab.request;
         }
@@ -3669,6 +4209,7 @@
             playerRequest = null;
             PlayerView.reset();
             Bridge.send('player.close');
+            resetChronology();
             seasonLinkToken += 1;
             state.playerTitle = '';
         }
@@ -4014,10 +4555,142 @@
         toast('ok', 'Открываем тайтл из ссылки');
     }
 
+    function partyMatchesCurrent(partyState) {
+        if (!partyState) {
+            return false;
+        }
+
+        const tab = activeTab();
+        if (tab && tab.kind === 'title' && tab.request) {
+            if (partyState.item && tab.request.item && partyState.item.id &&
+                tab.request.item.id === partyState.item.id) {
+                return true;
+            }
+
+            if (partyState.detailUrl && tab.request.detailUrl === partyState.detailUrl) {
+                return true;
+            }
+        }
+
+        return !!(partyState.title && state.playerTitle &&
+            normalize(partyState.title) === normalize(state.playerTitle));
+    }
+
+    function partyAllowedSource(sourceId, url) {
+        const hosts = {
+            animego: /^(?:www\.)?animego\.me$/i,
+            aniliberty: /^(?:www\.)?aniliberty\.(?:top|club|org)$/i,
+            animevost: /^(?:(?:www\.)?animevost\.(?:su|org|lol|tv)|v\d+\.vost\.pw)$/i,
+            dreamerscast: /^(?:www\.)?dreamerscast\.com$/i
+        };
+
+        const allowed = hosts[String(sourceId || '')];
+        if (!allowed) {
+            return false;
+        }
+
+        try {
+            const parsed = new URL(String(url || ''));
+            return /^https?:$/.test(parsed.protocol) && allowed.test(parsed.hostname);
+        } catch (error) {
+            return false;
+        }
+    }
+
+    /// Открывает тайтл, которым управляет другой участник, в текущей вкладке.
+    function openPartyTitle(partyState) {
+        if (!partyState || partyMatchesCurrent(partyState)) {
+            return false;
+        }
+
+        const found = partyState.item && partyState.item.title
+            ? partyState.item
+            : findItem(partyState.detailUrl);
+
+        const rawSources = found && Array.isArray(found.sources) && found.sources.length > 0
+            ? found.sources
+            : [{
+                sourceId: partyState.sourceId || '',
+                sourceName: '',
+                url: partyState.detailUrl || ''
+            }];
+
+        // Соединение защищено ключом комнаты, но адреса всё равно проверяем:
+        // принимать произвольные URL от собеседника нельзя.
+        const sources = rawSources.filter((source) =>
+            source && partyAllowedSource(source.sourceId, source.url));
+
+        const sourceId = partyState.sourceId || (sources[0] && sources[0].sourceId) || '';
+        const detailUrl = partyState.detailUrl || (sources[0] && sources[0].url) || '';
+
+        if (!partyAllowedSource(sourceId, detailUrl)) {
+            return false;
+        }
+
+        const item = found || {
+            id: 'party:' + normalize(partyState.title || detailUrl),
+            title: partyState.title || 'Тайтл',
+            coverUrl: '',
+            status: '',
+            episode: '',
+            year: '',
+            season: '',
+            sources: sources
+        };
+
+        const request = {
+            item: item,
+            sourceId: sourceId,
+            detailUrl: detailUrl,
+            sources: sources
+        };
+
+        const tab = activeTab();
+        if (tab && tab.kind === 'title') {
+            tab.request = request;
+            tab.title = item.title || partyState.title || 'Тайтл';
+            playerRequest = null;
+            resetChronology();
+            seasonLinkToken += 1;
+            state.playerTitle = '';
+
+            try {
+                history.replaceState(null, '', watchHash(sourceId, detailUrl));
+            } catch (error) {
+                /* noop */
+            }
+
+            activateTab(tab.id);
+            return true;
+        }
+
+        state.tabSeq += 1;
+        const nextTab = {
+            id: 'tab' + state.tabSeq,
+            kind: 'title',
+            title: item.title || partyState.title || 'Тайтл',
+            request: request
+        };
+        state.tabs.push(nextTab);
+
+        try {
+            history.replaceState(null, '', watchHash(sourceId, detailUrl));
+        } catch (error) {
+            /* noop */
+        }
+
+        activateTab(nextTab.id);
+        return true;
+    }
+
     function openSharedLink(text) {
         const shared = window.AppShare ? window.AppShare.decode(text) : null;
         if (!shared) {
             return false;
+        }
+
+        if (shared.partyHost && window.Party) {
+            window.Party.join(shared.partyHost, shared.partyRoom, shared.partySecret);
         }
 
         openSharedTitle(shared);
@@ -4145,6 +4818,21 @@
             });
         });
 
+        if (el.chronoRail) {
+            el.chronoRail.addEventListener('click', (event) => {
+                const target = event.target.closest('[data-chrono-open]');
+                if (!target) {
+                    return;
+                }
+
+                const sourceId = target.getAttribute('data-source');
+                const url = target.getAttribute('data-url');
+                if (sourceId && url) {
+                    openSeasonInCurrentTab(sourceId, url);
+                }
+            });
+        }
+
         el.tabs.addEventListener('click', (event) => {
             const filtersBtn = event.target.closest('[data-action="filters"]');
             if (filtersBtn) {
@@ -4213,11 +4901,13 @@
             }
         });
 
-        el.sourceSelect.addEventListener('change', () => {
-            state.activeSource = el.sourceSelect.value || 'all';
-            renderGrid();
-            updateMeta();
-        });
+        if (el.sourceSelect) {
+            el.sourceSelect.addEventListener('change', () => {
+                state.activeSource = el.sourceSelect.value || 'all';
+                renderGrid();
+                updateMeta();
+            });
+        }
 
         el.catalogView.addEventListener('scroll', () => {
             scheduleVirtualRender();
@@ -4668,6 +5358,7 @@
             }
             PlayerView.handleInfo(message);
             loadSeasonLinks(message).catch(() => {});
+            loadChronology(message).catch(() => {});
         });
         Bridge.on('player.sources', (message) => PlayerView.handleSources(message));
         Bridge.on('player.error', (message) => PlayerView.handleError(message));
@@ -4694,6 +5385,8 @@
     window.AppShiki = Shiki;
     Shiki.infoHtml = cardShikiMarkup;
     window.AppOpenLink = openSharedLink;
+    window.AppPartyOpen = openPartyTitle;
+    window.AppPartyAllowedSource = partyAllowedSource;
 
     window.AppBookmarks = {
         has(id) {
@@ -4795,6 +5488,9 @@
         el.brandBtn = document.getElementById('brandBtn');
         el.catalogView = document.getElementById('catalogView');
         el.playerView = document.getElementById('playerView');
+        el.chrono = document.getElementById('playerChrono');
+        el.chronoRail = document.getElementById('chronoRail');
+        el.chronoCount = document.getElementById('chronoCount');
         el.topbar = document.getElementById('topbar');
         el.winMinBtn = document.getElementById('winMinBtn');
         el.winMaxBtn = document.getElementById('winMaxBtn');

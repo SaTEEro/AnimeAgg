@@ -49,6 +49,7 @@ namespace AnimeAgg.App
         private CancellationTokenSource _playerCts;
         private CancellationTokenSource _searchCts;
         private PlayerSession _session;
+        private int _sourcesSeq;
         private bool _webReady;
         private bool _updateChecking;
         private bool _updateNotified;
@@ -127,7 +128,7 @@ namespace AnimeAgg.App
 
             SuspendLayout();
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "AnimeAgg";
+            Text = "AnimeAgg Test";
             FormBorderStyle = FormBorderStyle.None;
             ClientSize = new Size(1400, 900);
             MinimumSize = new Size(500, 600);
@@ -952,6 +953,44 @@ namespace AnimeAgg.App
             var sourceId = JsonUtil.GetString(message, "sourceId");
             var detailUrl = JsonUtil.GetString(message, "detailUrl");
             var coverUrl = JsonUtil.GetString(message, "coverUrl");
+            var titleSeason = JsonUtil.GetInt(message, "titleSeason");
+
+            // Пользователь источник не выбирает: открываем тайтл сразу на всех
+            // найденных сайтах и склеиваем их озвучки/серии.
+            var refs = new List<SourceRef>();
+            if (!string.IsNullOrWhiteSpace(detailUrl))
+            {
+                refs.Add(new SourceRef { SourceId = sourceId, DetailUrl = detailUrl });
+            }
+
+            foreach (var item in JsonUtil.GetList(message, "sources"))
+            {
+                var id = JsonUtil.GetString(item, "sourceId");
+                var url = JsonUtil.GetString(item, "url");
+                if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(url))
+                {
+                    continue;
+                }
+
+                if (refs.Any(r =>
+                    string.Equals(r.SourceId, id, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(r.DetailUrl, url, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                refs.Add(new SourceRef { SourceId = id, DetailUrl = url });
+            }
+
+            if (refs.Count == 0)
+            {
+                Send(new Dictionary<string, object>
+                {
+                    { "type", "player.error" },
+                    { "message", "Не указана ссылка на тайтл." }
+                });
+                return;
+            }
 
             if (_playerCts != null)
             {
@@ -962,10 +1001,11 @@ namespace AnimeAgg.App
             _playerCts = new CancellationTokenSource();
             var token = _playerCts.Token;
             _session = null;
+            _sourcesSeq += 1;
 
             try
             {
-                var session = await _player.OpenAsync(sourceId, detailUrl, token).ConfigureAwait(true);
+                var session = await _player.OpenAsync(refs, titleSeason, token).ConfigureAwait(true);
                 if (token.IsCancellationRequested)
                 {
                     return;
@@ -990,9 +1030,9 @@ namespace AnimeAgg.App
 
         private static Dictionary<string, object> BuildPlayerInfo(PlayerSession session, string coverUrl)
         {
-            var title = !string.IsNullOrWhiteSpace(session.Playlist.TitleName)
+            var title = session.Playlist != null && !string.IsNullOrWhiteSpace(session.Playlist.TitleName)
                 ? session.Playlist.TitleName
-                : session.Info.Title;
+                : (session.Info != null ? session.Info.Title : string.Empty);
 
             var episodes = session.Episodes
                 .Select(episode => new Dictionary<string, object>
@@ -1004,6 +1044,7 @@ namespace AnimeAgg.App
                         "voices", episode.Voices.Select(voice => new Dictionary<string, object>
                         {
                             { "vkId", voice.VkId },
+                            { "key", voice.Key },
                             { "label", voice.Label },
                             { "studio", voice.Studio },
                             { "type", voice.Type }
@@ -1021,22 +1062,26 @@ namespace AnimeAgg.App
                 })
                 .ToList();
 
+            var info = session.Info;
+            var hasEpisodes = session.HasEpisodes;
+
             return new Dictionary<string, object>
             {
                 { "type", "player.info" },
-                { "sourceId", session.Provider.Id },
-                { "sourceName", session.Provider.Name },
-                { "siteUrl", session.Info.SiteUrl },
+                { "sourceId", session.Provider != null ? session.Provider.Id : string.Empty },
+                { "sourceName", string.Empty },
+                { "siteUrl", info != null ? info.SiteUrl ?? string.Empty : string.Empty },
                 { "title", title },
                 { "coverUrl", coverUrl },
                 { "description", session.Description ?? string.Empty },
-                { "embedUrl", session.Info.EmbedUrl ?? string.Empty },
-                { "announcement", session.Info.Announcement },
-                { "notice", session.Info.Notice ?? string.Empty },
-                { "blocked", session.Info.Blocked },
-                { "blockedReason", session.Info.BlockedReason ?? string.Empty },
-                { "isSerial", session.Playlist.IsSerial },
-                { "defaultVkId", session.DefaultVkId },
+                { "embedUrl", hasEpisodes || info == null ? string.Empty : info.EmbedUrl ?? string.Empty },
+                { "announcement", !hasEpisodes && info != null && info.Announcement },
+                { "notice", hasEpisodes || info == null ? string.Empty : info.Notice ?? string.Empty },
+                { "blocked", !hasEpisodes && info != null && info.Blocked },
+                { "blockedReason", hasEpisodes || info == null ? string.Empty : info.BlockedReason ?? string.Empty },
+                { "hasEpisodes", hasEpisodes },
+                { "isSerial", session.Playlist == null || session.Playlist.IsSerial },
+                { "defaultVkId", session.DefaultVkId ?? string.Empty },
                 { "seasons", seasons },
                 { "episodes", episodes }
             };
@@ -1044,29 +1089,42 @@ namespace AnimeAgg.App
 
         private async Task LoadSourcesAsync(Dictionary<string, object> message)
         {
-            var vkId = JsonUtil.GetString(message, "vkId");
+            var vkId = JsonUtil.GetString(message, "voiceKey");
+            if (string.IsNullOrWhiteSpace(vkId))
+            {
+                vkId = JsonUtil.GetString(message, "vkId");
+            }
+
+            var season = JsonUtil.GetInt(message, "season");
+            var episode = JsonUtil.GetInt(message, "episode");
             var session = _session;
             if (session == null || string.IsNullOrWhiteSpace(vkId))
             {
                 return;
             }
 
+            var seq = ++_sourcesSeq;
+
             try
             {
-                var sources = await _player
-                    .GetSourcesAsync(session, vkId, CancellationToken.None)
+                var resolved = await _player
+                    .GetBestSourcesAsync(session, vkId, season, episode, CancellationToken.None)
                     .ConfigureAwait(true);
 
-                if (!ReferenceEquals(session, _session))
+                if (seq != _sourcesSeq || !ReferenceEquals(session, _session))
                 {
-                    // Пока грузили поток, пользователь сменил источник.
+                    // Пока выбирали лучший поток, пользователь сменил озвучку/серию.
                     return;
                 }
 
+                var sources = resolved.Sources;
                 Send(new Dictionary<string, object>
                 {
                     { "type", "player.sources" },
                     { "vkId", vkId },
+                    { "sourceId", resolved.SourceId ?? string.Empty },
+                    { "sourceName", resolved.SourceName ?? string.Empty },
+                    { "detailUrl", resolved.DetailUrl ?? string.Empty },
                     { "thumbUrl", sources.ThumbUrl },
                     { "duration", sources.Duration },
                     { "embedUrl", sources.EmbedUrl ?? string.Empty },
@@ -1083,6 +1141,11 @@ namespace AnimeAgg.App
             }
             catch (Exception ex)
             {
+                if (seq != _sourcesSeq || !ReferenceEquals(session, _session))
+                {
+                    return;
+                }
+
                 Send(new Dictionary<string, object>
                 {
                     { "type", "player.error" },

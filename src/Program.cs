@@ -19,6 +19,13 @@ namespace AnimeAgg
                 return;
             }
 
+            if (args != null && args.Length > 1 && string.Equals(args[0], "--probe", StringComparison.OrdinalIgnoreCase))
+            {
+                var exitCode = Probe.RunAsync(args).GetAwaiter().GetResult();
+                Environment.Exit(exitCode);
+                return;
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
