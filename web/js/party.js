@@ -73,6 +73,9 @@
 
     let clients = new Map();
     let brokerIndex = 0;
+    let ntfyActive = false;
+    let ntfyTimer = 0;
+    let ntfySeen = new Set();
     let role = '';
     let roomId = '';
     let hostId = '';
@@ -644,6 +647,8 @@
                 /* noop */
             }
         });
+
+        publishNtfy(message);
     }
 
     function rememberSignal(id) {
@@ -1446,6 +1451,98 @@
         startJoinRetry();
     }
 
+    function ntfyTopic() {
+        return 'animeagg-party-v1-' + roomId;
+    }
+
+    function startNtfy() {
+        if (ntfyActive || !roomId) {
+            return;
+        }
+
+        ntfyActive = true;
+        ntfySeen = new Set();
+        setStatus('Подключаемся через резервный HTTPS-канал…');
+
+        const poll = async () => {
+            if (!ntfyActive) {
+                return;
+            }
+
+            try {
+                const response = await fetch(
+                    'https://ntfy.sh/' + encodeURIComponent(ntfyTopic()) +
+                    '/json?poll=1&since=all',
+                    { headers: { 'Accept': 'application/x-ndjson' } }
+                );
+
+                if (response.ok) {
+                    const body = await response.text();
+                    body.split(/\r?\n/).forEach((line) => {
+                        if (!line.trim()) {
+                            return;
+                        }
+
+                        let item;
+                        try {
+                            item = JSON.parse(line);
+                        } catch (error) {
+                            return;
+                        }
+
+                        if (!item || item.event !== 'message' || !item.message || !item.id) {
+                            return;
+                        }
+
+                        if (ntfySeen.has(item.id)) {
+                            return;
+                        }
+
+                        ntfySeen.add(item.id);
+                        if (ntfySeen.size > 400) {
+                            ntfySeen.clear();
+                        }
+
+                        try {
+                            onMqttMessage(topic, item.message);
+                        } catch (error) {
+                            /* noop */
+                        }
+                    });
+                }
+            } catch (error) {
+                /* retry */
+            }
+
+            if (ntfyActive) {
+                ntfyTimer = setTimeout(poll, 1200);
+            }
+        };
+
+        poll();
+    }
+
+    function stopNtfy() {
+        ntfyActive = false;
+        if (ntfyTimer) {
+            clearTimeout(ntfyTimer);
+            ntfyTimer = 0;
+        }
+        ntfySeen = new Set();
+    }
+
+    function publishNtfy(message) {
+        if (!ntfyActive || !roomId) {
+            return;
+        }
+
+        fetch('https://ntfy.sh/' + encodeURIComponent(ntfyTopic()), {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify(message)
+        }).catch(() => {});
+    }
+
     function attachSignal(url, instance) {
         clients.set(url, instance);
         instance.on('message', onMqttMessage);
@@ -1479,7 +1576,8 @@
 
         brokerIndex += 1;
         if (brokerIndex >= BROKERS.length) {
-            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
+            startNtfy();
+            startJoinRetry();
             return;
         }
 
@@ -1494,9 +1592,8 @@
 
     async function connectGuestBroker() {
         if (brokerIndex >= BROKERS.length) {
-            role = '';
-            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
-            return false;
+            startNtfy();
+            return true;
         }
 
         try {
@@ -1568,11 +1665,7 @@
             }
         }
 
-        if (!connected) {
-            role = '';
-            setStatus('Не удалось подключиться к сигнальным серверам. Проверьте сеть/VPN.');
-            return '';
-        }
+        startNtfy();
 
         // Остальные брокеры — резерв для гостей с другим сетевым доступом.
         BROKERS.forEach((url, index) => {
@@ -1672,6 +1765,7 @@
         stopHeartbeat();
         stopJoinRetry();
         stopGuestWatch();
+        stopNtfy();
         clearRecoveryTimer();
 
         // Сбрасываем роль до закрытия соединений, чтобы их обработчики
