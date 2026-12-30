@@ -87,6 +87,9 @@
     let peers = new Map();
     let lastOffers = new Map();
     let roster = new Set();
+    let relayGuests = new Set();
+    let relayActive = false;
+    let relayTimer = 0;
     let active = false;
     let recovering = false;
     let recoveryCandidates = [];
@@ -453,17 +456,83 @@
             return;
         }
 
-        const ids = Array.from(peers.entries())
-            .filter(([, entry]) => entry && entry._authed && entry.connected)
-            .map(([id]) => id);
-
-        sendData({
+        const ids = rosterIds();
+        const message = {
             t: 'roster',
             app: APP_ID,
             host: myId,
             ids: ids,
             from: myId
+        };
+
+        sendData(message);
+        relayGuests.forEach((id) => publishRelay(id, {
+            op: 'roster',
+            host: myId,
+            ids: ids,
+            from: myId
+        }));
+    }
+
+    function relayCount() {
+        return relayGuests.size;
+    }
+
+    function rosterIds() {
+        const ids = new Set(Array.from(relayGuests));
+        Array.from(peers.entries()).forEach(([id, entry]) => {
+            if (entry && entry._authed && entry.connected) {
+                ids.add(id);
+            }
         });
+        return Array.from(ids);
+    }
+
+    function publishRelay(to, payload) {
+        if (!signalKey || !to || !roomId) {
+            return Promise.resolve();
+        }
+
+        return encryptSignal(payload).then((envelope) => {
+            publish({
+                t: 'relay',
+                room: roomId,
+                from: myId,
+                to: to,
+                id: randomId(18),
+                iv: envelope.iv,
+                d: envelope.data
+            });
+        }).catch(() => {});
+    }
+
+    function startRelayFallback() {
+        if (role !== 'guest' || active || relayTimer) {
+            return;
+        }
+
+        partyLog('relay.start', { host: leaderId || hostId });
+        const tick = () => {
+            if (role !== 'guest' || active) {
+                stopRelayFallback();
+                return;
+            }
+
+            publishRelay(leaderId || hostId, {
+                op: 'join',
+                from: myId
+            });
+        };
+
+        tick();
+        relayTimer = setInterval(tick, 3000);
+    }
+
+    function stopRelayFallback() {
+        if (relayTimer) {
+            clearInterval(relayTimer);
+            relayTimer = 0;
+        }
     }
 
     function updatePeers() {
@@ -473,8 +542,8 @@
         }
 
         const count = role === 'host'
-            ? 1 + authedPeers().length
-            : Math.max(1 + roster.size, 1);
+            ? 1 + rosterIds().length
+            : Math.max(1 + roster.size, relayActive ? 2 : 1);
         setBadge('Совместный просмотр · ' + count);
 
         if (ui && ui.leave) {
@@ -482,7 +551,7 @@
         }
 
         if (role === 'host') {
-            setStatus(authedPeers().length > 0
+            setStatus(rosterIds().length > 0
                 ? 'В комнате: ' + count + '. Изменения синхронизируются.'
                 : 'Комната создана. Отправьте ссылку друзьям.');
         } else {
@@ -979,6 +1048,9 @@
                 }
 
                 sendData({ t: 'control', app: APP_ID, c: control, from: myId }, entry._id);
+                relayGuests.forEach((id) => publishRelay(id, {
+                    op: 'control', c: control, from: myId
+                }));
             }
 
             return;
@@ -989,6 +1061,9 @@
             if (state) {
                 applyRemoteState(state);
                 sendData({ t: 'state', app: APP_ID, s: state, from: myId }, entry._id);
+                relayGuests.forEach((id) => publishRelay(id, {
+                    op: 'state', s: state, from: myId
+                }));
             }
             return;
         }
@@ -1005,7 +1080,17 @@
 
         peers.delete(leaderId);
 
-        if (!active || recovering) {
+        if (relayActive) {
+            setStatus('WebRTC потерян. Работаем через MQTT-резерв.');
+            return;
+        }
+
+        if (!active) {
+            startRelayFallback();
+            return;
+        }
+
+        if (recovering) {
             return;
         }
 
@@ -1153,9 +1238,12 @@
         connectTimer = setTimeout(() => {
             if (!active) {
                 setStatus(recovering
-                    ? 'Новый хост не отвечает. Пробуем другой канал…'
-                    : 'Комната не отвечает. Пробуем резервный сигнальный сервер…');
-                tryNextBroker();
+                    ? 'Новый хост не отвечает. Пробуем резервный канал…'
+                    : 'WebRTC не установился. Пробуем MQTT-резерв…');
+                startRelayFallback();
+                if (clients.size === 0) {
+                    tryNextBroker();
+                }
             }
         }, 15000);
     }
@@ -1278,6 +1366,7 @@
                     error: error && error.message ? error.message : String(error)
                 });
                 setStatus('Ошибка WebRTC: ' + (error && error.message ? error.message : error));
+                startRelayFallback();
             });
 
             setStatus('Устанавливаем P2P-соединение…');
@@ -1341,6 +1430,131 @@
         await createHostPeer(from);
     }
 
+    async function onRelayMessage(message) {
+        if (!message || message.t !== 'relay' || message.room !== roomId) {
+            return;
+        }
+
+        if (message.to && message.to !== myId) {
+            return;
+        }
+
+        let payload;
+        try {
+            payload = await decryptSignal(message);
+        } catch (error) {
+            return;
+        }
+
+        if (!payload || typeof payload !== 'object') {
+            return;
+        }
+
+        if (role === 'host') {
+            const from = text(message.from, 80);
+            if (!from || from === myId) {
+                return;
+            }
+
+            if (payload.op === 'join') {
+                relayGuests.add(from);
+                partyLog('relay.join', { guest: from });
+                updatePeers();
+                broadcastRoster();
+                const state = cleanState(playerState());
+                if (state) {
+                    publishRelay(from, { op: 'state', s: state, from: myId });
+                }
+                startHeartbeat();
+                return;
+            }
+
+            if (!relayGuests.has(from)) {
+                return;
+            }
+
+            if (payload.op === 'state') {
+                const state = cleanState(payload.s);
+                if (state) {
+                    applyRemoteState(state);
+                    sendData({ t: 'state', app: APP_ID, s: state, from: myId }, from);
+                    relayGuests.forEach((id) => {
+                        if (id !== from) {
+                            publishRelay(id, { op: 'state', s: state, from: myId });
+                        }
+                    });
+                }
+                return;
+            }
+
+            if (payload.op === 'control') {
+                const control = cleanControl(payload.c);
+                if (control) {
+                    if (window.PlayerView && window.PlayerView.applyPartyControl) {
+                        window.PlayerView.applyPartyControl(control);
+                    }
+                    sendData({ t: 'control', app: APP_ID, c: control, from: myId }, from);
+                    relayGuests.forEach((id) => {
+                        if (id !== from) {
+                            publishRelay(id, { op: 'control', c: control, from: myId });
+                        }
+                    });
+                }
+            }
+
+            return;
+        }
+
+        if (role !== 'guest' || message.from !== leaderId) {
+            return;
+        }
+
+        lastHostSeen = Date.now();
+
+        if (payload.op === 'roster') {
+            const ids = Array.isArray(payload.ids)
+                ? payload.ids.map((id) => text(id, 80)).filter(Boolean)
+                : [];
+            roster = new Set(ids);
+            roster.add(myId);
+            if (payload.host) {
+                leaderId = text(payload.host, 80);
+            }
+        }
+
+        if (payload.op === 'join') {
+            return;
+        }
+
+        const wasActive = active && relayActive;
+        active = true;
+        relayActive = true;
+        if (!wasActive) {
+            stopJoinRetry();
+            stopRelayFallback();
+            clearRecoveryTimer();
+            startGuestWatch();
+            updatePeers();
+            setStatus('Подключено к комнате через резервный MQTT-канал. В комнате: ' +
+                Math.max(roster.size + 1, 2) + '.');
+        }
+
+        if (payload.op === 'state') {
+            const state = cleanState(payload.s);
+            if (state) {
+                applyRemoteState(state);
+            }
+            return;
+        }
+
+        if (payload.op === 'control') {
+            const control = cleanControl(payload.c);
+            if (control && window.PlayerView && window.PlayerView.applyPartyControl) {
+                window.PlayerView.applyPartyControl(control);
+            }
+        }
+    }
+
     async function onMqttMessage(receivedTopic, payload) {
         if (receivedTopic !== topic) {
             return;
@@ -1364,6 +1578,9 @@
             } else if (message.t === 'sig') {
                 partyLog('mqtt.sig', { from: message.from, to: message.to });
                 await onSignalMessage(message);
+            } else if (message.t === 'relay') {
+                partyLog('mqtt.relay', { from: message.from, to: message.to });
+                await onRelayMessage(message);
             } else if (message.t === 'busy' && role === 'guest' && message.to === myId) {
                 setStatus('В комнате нет свободных мест. Попросите владельца создать новую.');
             } else if (message.t === 'leader' && message.host) {
@@ -1384,7 +1601,7 @@
     function startHeartbeat() {
         stopHeartbeat();
         heartbeat = setInterval(() => {
-            if (role === 'host' && peerCount() > 0) {
+            if (role === 'host' && (peerCount() > 0 || relayGuests.size > 0)) {
                 sendState();
             }
         }, HEARTBEAT_MS);
@@ -1496,6 +1713,8 @@
         role = 'host';
         leaderId = myId;
         roster = new Set();
+        relayGuests = new Set();
+        relayActive = false;
         startHeartbeat();
         updatePeers();
         setStatus('Вы стали хостом комнаты. Остальные участники переподключаются.');
@@ -1641,7 +1860,7 @@
     }
 
     async function tryNextBroker() {
-        if (role !== 'guest' || active) {
+        if (role !== 'guest' || active || relayActive) {
             return;
         }
 
@@ -1718,6 +1937,8 @@
         peers = new Map();
         lastOffers = new Map();
         roster = new Set();
+        relayGuests = new Set();
+        relayActive = false;
 
         if (!roomSecret) {
             role = '';
@@ -1824,6 +2045,8 @@
         peers = new Map();
         lastOffers = new Map();
         roster = new Set([myId]);
+        relayGuests = new Set();
+        relayActive = false;
         showModal(true);
         setStatus('Подключаемся к комнате…');
 
@@ -1851,6 +2074,7 @@
         stopJoinRetry();
         stopGuestWatch();
         stopNtfy();
+        stopRelayFallback();
         clearRecoveryTimer();
 
         // Сбрасываем роль до закрытия соединений, чтобы их обработчики
@@ -1874,6 +2098,8 @@
         peers = new Map();
         lastOffers = new Map();
         roster = new Set();
+        relayGuests = new Set();
+        relayActive = false;
         link = '';
         seen = new Set();
 
@@ -1890,7 +2116,7 @@
     }
 
     function sendState() {
-        if (!active || peerCount() === 0) {
+        if (!active) {
             return;
         }
 
@@ -1899,11 +2125,19 @@
             return;
         }
 
-        sendData({ t: 'state', app: APP_ID, s: state, from: myId });
+        if (peerCount() > 0) {
+            sendData({ t: 'state', app: APP_ID, s: state, from: myId });
+        }
+
+        if (role === 'host') {
+            relayGuests.forEach((id) => publishRelay(id, { op: 'state', s: state, from: myId }));
+        } else if (relayActive && peerCount() === 0) {
+            publishRelay(leaderId, { op: 'state', s: state, from: myId });
+        }
     }
 
     function sendControl(control) {
-        if (!active || peerCount() === 0) {
+        if (!active) {
             return;
         }
 
@@ -1912,7 +2146,15 @@
             return;
         }
 
-        sendData({ t: 'control', app: APP_ID, c: clean, from: myId });
+        if (peerCount() > 0) {
+            sendData({ t: 'control', app: APP_ID, c: clean, from: myId });
+        }
+
+        if (role === 'host') {
+            relayGuests.forEach((id) => publishRelay(id, { op: 'control', c: clean, from: myId }));
+        } else if (relayActive && peerCount() === 0) {
+            publishRelay(leaderId, { op: 'control', c: clean, from: myId });
+        }
     }
 
     window.PartyTransportAvailable = function () {
