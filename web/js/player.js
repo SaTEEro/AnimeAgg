@@ -2423,6 +2423,7 @@
             Bridge.send('player.open', {
                 sourceId: request.sourceId,
                 detailUrl: request.detailUrl,
+                title: request.item ? request.item.title : '',
                 coverUrl: request.item ? request.item.coverUrl : '',
                 titleSeason: request.item ? (seasonNumberFromTitle(request.item.title) || 0) : 0,
                 sources: (request.sources || [])

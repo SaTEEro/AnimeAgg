@@ -12,6 +12,7 @@ using System.Windows.Forms;
 using AnimeAgg.Core.Model;
 using AnimeAgg.Core.Providers;
 using AnimeAgg.Core.Services;
+using AnimeAgg.Core.Text;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -998,6 +999,7 @@ namespace AnimeAgg.App
             var detailUrl = JsonUtil.GetString(message, "detailUrl");
             var coverUrl = JsonUtil.GetString(message, "coverUrl");
             var titleSeason = JsonUtil.GetInt(message, "titleSeason");
+            var title = JsonUtil.GetString(message, "title").Trim();
 
             // Пользователь источник не выбирает: открываем тайтл сразу на всех
             // найденных сайтах и склеиваем их озвучки/серии.
@@ -1049,6 +1051,16 @@ namespace AnimeAgg.App
 
             try
             {
+                AppendPartyLog("[player] open title='" + title + "' refs=" + refs.Count +
+                               " (" + string.Join(",", refs.Select(r => r.SourceId)) + ")");
+
+                if (refs.Count <= 2 && !string.IsNullOrWhiteSpace(title))
+                {
+                    await AddSourcesByTitleAsync(title, refs, token).ConfigureAwait(true);
+                    AppendPartyLog("[player] enriched refs=" + refs.Count +
+                                   " (" + string.Join(",", refs.Select(r => r.SourceId)) + ")");
+                }
+
                 var session = await _player.OpenAsync(refs, titleSeason, token).ConfigureAwait(true);
                 if (token.IsCancellationRequested)
                 {
@@ -1056,6 +1068,13 @@ namespace AnimeAgg.App
                 }
 
                 _session = session;
+                var firstEpisode = session.Episodes.FirstOrDefault();
+                if (firstEpisode != null)
+                {
+                    AppendPartyLog("[player] voices S" + firstEpisode.Season + "E" + firstEpisode.Episode +
+                                   " = " + string.Join(" | ", firstEpisode.Voices.Select(v => v.Label)));
+                }
+
                 Send(BuildPlayerInfo(session, coverUrl));
             }
             catch (OperationCanceledException)
@@ -1068,6 +1087,78 @@ namespace AnimeAgg.App
                 {
                     { "type", "player.error" },
                     { "message", ex.Message }
+                });
+            }
+        }
+
+        /// <summary>
+        /// Добирает источники по названию, если карточка пришла из одного раздела:
+        /// сайты раскладывают один тайтл по разным разделам (сериалы/онгоинги),
+        /// из-за чего без этого в плеере была бы только одна озвучка.
+        /// </summary>
+        private static async Task AddSourcesByTitleAsync(
+            string title,
+            List<SourceRef> refs,
+            CancellationToken token)
+        {
+            var known = new HashSet<string>(refs.Select(r => r.SourceId), StringComparer.OrdinalIgnoreCase);
+            var targets = ProviderRegistry.All
+                .Where(provider => !known.Contains(provider.Id))
+                .ToList();
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            var tasks = targets.Select(async provider =>
+            {
+                try
+                {
+                    using (var cts = CancellationTokenSource.CreateLinkedTokenSource(token))
+                    {
+                        cts.CancelAfter(TimeSpan.FromSeconds(7));
+                        var items = await provider.SearchAsync(title, cts.Token).ConfigureAwait(false);
+                        return Tuple.Create(provider, items);
+                    }
+                }
+                catch
+                {
+                    return Tuple.Create<IAnimeProvider, IReadOnlyList<CatalogEntry>>(provider, null);
+                }
+            }).ToList();
+
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            foreach (var result in results)
+            {
+                var items = result.Item2;
+                if (items == null)
+                {
+                    continue;
+                }
+
+                var best = items
+                    .Where(item => item != null && !string.IsNullOrWhiteSpace(item.Url))
+                    .Where(item => TextUtil.IsSameTitle(title, item.Title))
+                    .OrderByDescending(item => TextUtil.Similarity(
+                        TextUtil.NormalizeTitle(title),
+                        TextUtil.NormalizeTitle(item.Title)))
+                    .FirstOrDefault();
+
+                if (best == null)
+                {
+                    continue;
+                }
+
+                if (refs.Any(r => string.Equals(r.DetailUrl, best.Url, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                refs.Add(new SourceRef
+                {
+                    SourceId = result.Item1.Id,
+                    DetailUrl = best.Url
                 });
             }
         }
