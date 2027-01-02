@@ -3591,20 +3591,20 @@
         return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
     }
 
-    /// Порядок как на странице хронологии Shikimori: от новых к старым.
+    /// Хронология — от старых тайтлов к новым.
     /// Не зависит от связей графа, поэтому не «прыгает» между вкладками.
     function chronoSortByDate(nodes) {
         return (nodes || []).slice().sort((a, b) => {
             const da = String(a.date || '');
             const db = String(b.date || '');
             if (da && db && da !== db) {
-                return da < db ? 1 : -1;
+                return da < db ? -1 : 1;
             }
 
-            const ya = Number(a.year) || 0;
-            const yb = Number(b.year) || 0;
+            const ya = Number(a.year) || 9999;
+            const yb = Number(b.year) || 9999;
             if (ya !== yb) {
-                return yb - ya;
+                return ya - yb;
             }
 
             return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
