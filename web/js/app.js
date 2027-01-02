@@ -79,6 +79,12 @@
     let virtualRaf = 0;
     let seasonLinkToken = 0;
     let chronologyToken = 0;
+    let chronologyNodes = null;
+    let chronologyKeep = null;
+    let chronologyRequest = null;
+    let chronologyRetryTimer = 0;
+    let chronologyRetryCount = 0;
+    let partyTabId = '';
     let seasonFindSeq = 0;
     const seasonFindWaiters = new Map();
     const seasonFindCache = new Map();
@@ -166,7 +172,7 @@
     const SHIKI_KEY = 'animeagg.shiki.v10';
     const SHIKI_DESC_KEY = 'animeagg.shiki.desc.v1';
     const SHIKI_PAGE_KEY = 'animeagg.shiki.pages.v1';
-    const SHIKI_FRANCHISE_KEY = 'animeagg.shiki.franchise.v2';
+    const SHIKI_FRANCHISE_KEY = 'animeagg.shiki.franchise.v3';
     const SHIKI_GENRES_KEY = 'animeagg.shiki.genres.v2';
     const SHIKI_TTL = 7 * 24 * 60 * 60 * 1000;
     const SHIKI_GAP = 300;
@@ -323,13 +329,36 @@
         /// Собирает цепочку приквелов/сиквелов и связанные фильмы/OVA вокруг
         /// тайтла. Основной сюжет задаёт порядок, фильмы и спешлы добавляются
         /// к франшизе и сортируются по году или по расписанию показов.
+        /// Ищет уже построенную франшизу, в которой есть этот тайтл.
+        /// Так порядок не зависит от того, с какой вкладки/серии открыли хронологию.
+        function findCachedFranchise(id) {
+            const wanted = String(id || '');
+            if (!wanted) {
+                return null;
+            }
+
+            const keys = Object.keys(franchises);
+            for (const key of keys) {
+                const graph = franchises[key];
+                if (!graph || Date.now() - (graph.at || 0) >= SHIKI_TTL) {
+                    continue;
+                }
+
+                if ((graph.nodes || []).some((node) => String(node && node.id) === wanted)) {
+                    return graph;
+                }
+            }
+
+            return null;
+        }
+
         async function loadFranchise(rootId) {
             const key = String(rootId || '');
             if (!key) {
                 return null;
             }
 
-            const cached = franchises[key];
+            const cached = franchises[key] || findCachedFranchise(key);
             if (cached && Date.now() - (cached.at || 0) < SHIKI_TTL) {
                 return cached;
             }
@@ -338,6 +367,7 @@
             const edges = [];
             const seen = new Set([key]);
             const queue = [key];
+            let incomplete = false;
 
             const rootEntry = entryById(key);
             if (rootEntry) {
@@ -349,11 +379,21 @@
                 guard += 1;
                 const id = queue.shift();
                 let related = [];
+                let fetched = false;
 
-                try {
-                    related = await getJson(SHIKI_API + '/animes/' + id + '/related');
-                } catch (error) {
-                    related = [];
+                for (let attempt = 0; attempt < 3 && !fetched; attempt += 1) {
+                    try {
+                        related = await getJson(SHIKI_API + '/animes/' + id + '/related');
+                        fetched = true;
+                    } catch (error) {
+                        related = [];
+                        await new Promise((resolve) => setTimeout(resolve, 500 + attempt * 500));
+                    }
+                }
+
+                if (!fetched) {
+                    incomplete = true;
+                    continue;
                 }
 
                 (related || []).forEach((link) => {
@@ -368,17 +408,9 @@
                         relation.indexOf('продолжение') >= 0;
                     const isPrequel = relation.indexOf('prequel') >= 0 ||
                         relation.indexOf('предыстория') >= 0;
-                    const kind = String(anime.kind || '');
-                    const isExtra = kind === 'movie' ||
-                        kind === 'ova' ||
-                        kind === 'ona' ||
-                        kind === 'special' ||
-                        kind === 'tv_special';
 
-                    if (!isSequel && !isPrequel && !isExtra) {
-                        return;
-                    }
-
+                    // В хронологию попадают все связанные тайтлы (включая side story,
+                    // recap и OVA), иначе у разных входных точек получался разный набор.
                     if (!nodes.has(other)) {
                         nodes.set(other, nodeFromAnime(anime));
                     }
@@ -389,8 +421,8 @@
                         edges.push({ from: other, to: id });
                     }
 
-                    // Фильмы и спешлы не раскручиваем рекурсивно: их связи
-                    // почти всегда дублируют основной сериал и только шумят.
+                    // Рекурсивно идём только по сюжетным связям: иначе через
+                    // кроссоверы можно утащить в хронологию чужую франшизу.
                     if ((isSequel || isPrequel) && !seen.has(other) && nodes.size < 80) {
                         seen.add(other);
                         queue.push(other);
@@ -401,8 +433,14 @@
             const result = {
                 at: Date.now(),
                 nodes: Array.from(nodes.values()),
-                edges: edges
+                edges: edges,
+                incomplete: incomplete
             };
+
+            if (incomplete) {
+                // Неполную франшизу не кэшируем: иначе она закрепится на неделю.
+                return cached || result;
+            }
 
             franchises[key] = result;
             saveFranchises();
@@ -3186,7 +3224,33 @@
             return;
         }
 
-        location.hash = hash;
+        // Внутренние переходы не пишем в историю браузера: иначе кнопка
+        // «Назад» возвращает к состояниям закрытых вкладок и открывает их заново.
+        try {
+            history.replaceState(null, '', hash);
+        } catch (error) {
+            location.hash = hash;
+            return;
+        }
+
+        applyRoute();
+    }
+
+    /// Держит адрес страницы в соответствии с активной вкладкой, чтобы
+    /// «Обновить» открывало текущую вкладку, а не последнюю закрытую.
+    function syncHashForTab(tab) {
+        let hash = '#/';
+        if (tab && tab.kind === 'title' && tab.request && tab.request.detailUrl) {
+            hash = watchHash(tab.request.sourceId || '', tab.request.detailUrl);
+        }
+
+        try {
+            if (location.hash !== hash) {
+                history.replaceState(null, '', hash);
+            }
+        } catch (error) {
+            /* noop */
+        }
     }
 
     function findItem(url) {
@@ -3527,6 +3591,26 @@
         return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
     }
 
+    /// Порядок как на странице хронологии Shikimori: от новых к старым.
+    /// Не зависит от связей графа, поэтому не «прыгает» между вкладками.
+    function chronoSortByDate(nodes) {
+        return (nodes || []).slice().sort((a, b) => {
+            const da = String(a.date || '');
+            const db = String(b.date || '');
+            if (da && db && da !== db) {
+                return da < db ? 1 : -1;
+            }
+
+            const ya = Number(a.year) || 0;
+            const yb = Number(b.year) || 0;
+            if (ya !== yb) {
+                return yb - ya;
+            }
+
+            return String(a.title || '').localeCompare(String(b.title || ''), 'ru');
+        });
+    }
+
     /// Топологический порядок: приквел всегда раньше сиквела.
     /// Среди свободных узлов — сначала более ранний год.
     function chronoOrder(nodes, edges) {
@@ -3758,6 +3842,7 @@
     }
 
     function clearChronology() {
+        chronologyNodes = null;
         if (el && el.chrono) {
             el.chrono.hidden = true;
         }
@@ -3769,6 +3854,9 @@
 
     function resetChronology() {
         chronologyToken += 1;
+        chronologyRequest = null;
+        chronologyRetryCount = 0;
+        clearTimeout(chronologyRetryTimer);
         clearChronology();
     }
 
@@ -3816,7 +3904,8 @@
                 body + '</div>';
         }
 
-        return '<button class="' + classes + '" type="button" data-chrono-open="1" data-source="' +
+        return '<button class="' + classes + '" type="button" data-chrono-open="1" data-chrono-id="' +
+            escapeHtml(node.id) + '" data-source="' +
             escapeHtml(source.sourceId) + '" data-url="' + escapeHtml(source.url) +
             (from ? '" data-season="1" data-episode="' + from : '') +
             '" title="Открыть: ' + escapeHtml(title + (range ? ' · ' + range : '')) + '">' + body + '</button>';
@@ -3827,6 +3916,7 @@
             return;
         }
 
+        chronologyNodes = nodes;
         el.chrono.hidden = false;
         if (el.chronoCount) {
             el.chronoCount.textContent = nodes.length + ' ' +
@@ -3900,7 +3990,34 @@
         }
     }
 
-    async function loadChronology(message) {
+    function scheduleChronologyRetry() {
+        if (!chronologyRequest) {
+            return;
+        }
+
+        if (chronologyRetryCount >= 20) {
+            chronologyRequest = null;
+            clearChronology();
+            return;
+        }
+
+        chronologyRetryCount += 1;
+        clearTimeout(chronologyRetryTimer);
+        const request = chronologyRequest;
+        chronologyRetryTimer = setTimeout(() => {
+            if (chronologyRequest === request) {
+                loadChronology(request, true).catch(() => {});
+            }
+        }, 1200);
+    }
+
+    async function loadChronology(message, retry) {
+        if (!retry) {
+            chronologyRequest = message;
+            chronologyRetryCount = 0;
+            clearTimeout(chronologyRetryTimer);
+        }
+
         const token = ++chronologyToken;
         const title = (message && message.title) || '';
         const item = state.currentItem || null;
@@ -3908,6 +4025,21 @@
 
         if (!shikiTitle || !window.AppShiki) {
             clearChronology();
+            return;
+        }
+
+        // Переход по хронологии: список уже построен, показываем его же,
+        // только переносим отметку «Вы здесь».
+        if (!retry && chronologyKeep && chronologyKeep.nodes && chronologyKeep.nodes.length > 0) {
+            const keep = chronologyKeep;
+            chronologyKeep = null;
+            chronologyRequest = null;
+
+            const position = window.PlayerView && typeof window.PlayerView.currentPosition === 'function'
+                ? window.PlayerView.currentPosition()
+                : { episode: 0 };
+            const episode = Number(keep.episode) || Number(position && position.episode) || 0;
+            renderChronology(keep.nodes, keep.id, episode);
             return;
         }
 
@@ -3941,7 +4073,8 @@
         }
 
         if (!entry || !entry.id) {
-            clearChronology();
+            // Shikimori ещё не ответил — попробуем позже, блок не скрываем.
+            scheduleChronologyRetry();
             return;
         }
 
@@ -3951,11 +4084,13 @@
         }
 
         if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
-            clearChronology();
+            scheduleChronologyRetry();
             return;
         }
 
-        const ordered = chronoOrder(graph.nodes, graph.edges);
+        const ordered = chronoScheduleFor(graph.nodes)
+            ? chronoOrder(graph.nodes, graph.edges)
+            : chronoSortByDate(graph.nodes);
         const position = window.PlayerView && typeof window.PlayerView.currentPosition === 'function'
             ? window.PlayerView.currentPosition()
             : { season: 1, episode: 0 };
@@ -3965,10 +4100,13 @@
         const nodes = chronoApplyMovieSchedule(ordered, maxEpisode);
 
         if (nodes.length < 2) {
+            chronologyRequest = null;
             clearChronology();
             return;
         }
 
+        chronologyRequest = null;
+        chronologyRetryCount = 0;
         await resolveChronologyCards(nodes, entry.id, token, currentEpisode);
     }
 
@@ -4123,7 +4261,7 @@
         return state.activeTabId;
     }
 
-    function showPlayer(sourceId, url) {
+    function showPlayer(sourceId, url, options) {
         const item = findItem(url);
         let tab = state.tabs.find((entry) => entry.kind === 'title' && (
             (item && entry.request.item && entry.request.item.id === item.id) ||
@@ -4146,6 +4284,13 @@
         } else if (tab.request.detailUrl !== url || tab.request.sourceId !== sourceId) {
             tab.request = Object.assign({}, tab.request, { sourceId: sourceId, detailUrl: url });
             playerRequest = null;
+        }
+
+        if (options && options.background) {
+            renderWindowTabs();
+            renderTabs();
+            saveTabs();
+            return;
         }
 
         activateTab(tab.id);
@@ -4196,8 +4341,19 @@
         activateTab(tab.id);
     }
 
-    function openChronoNode(sourceId, url, season, episode) {
+    function openChronoNode(sourceId, url, season, episode, chronoId) {
         const target = Number(episode) || 0;
+
+        if (chronoId && chronologyNodes && chronologyNodes.length > 0) {
+            // Порядок хронологии не пересобираем: запоминаем текущий список,
+            // чтобы после перехода только сдвинуть отметку «Вы здесь».
+            chronologyKeep = {
+                nodes: chronologyNodes,
+                id: String(chronoId),
+                episode: target
+            };
+        }
+
         if (target > 0 && window.PlayerView &&
             typeof window.PlayerView.setSharedResume === 'function') {
             window.PlayerView.setSharedResume({
@@ -4215,6 +4371,25 @@
     function activeTab() {
         return state.tabs.find((tab) => tab.id === state.activeTabId) || state.tabs[0];
     }
+
+    /// Комната «Смотреть вместе» живёт в своей вкладке: остальные вкладки,
+    /// открытые до/после создания комнаты, она не трогает.
+    function partyTab() {
+        return state.tabs.find((tab) => tab.id === partyTabId) || null;
+    }
+
+    function partyIsCurrentTab() {
+        return !!partyTabId && state.activeTabId === partyTabId;
+    }
+
+    function bindPartyTab(id) {
+        partyTabId = id || '';
+    }
+
+    window.AppPartyIsCurrentTab = partyIsCurrentTab;
+    window.AppPartyBindCurrentTab = () => bindPartyTab(state.activeTabId);
+    window.AppPartyBindTab = (id) => bindPartyTab(id);
+    window.AppPartyTabId = () => partyTabId;
 
     function renderWindowTabs() {
         if (!el.windowTabs) {
@@ -4282,6 +4457,7 @@
         renderWindowTabs();
         renderTabs();
         saveTabs();
+        syncHashForTab(tab);
 
         if (tab.kind === 'home') {
             showHomeView();
@@ -4795,22 +4971,31 @@
             sources: sources
         };
 
-        const tab = activeTab();
-        if (tab && tab.kind === 'title') {
-            tab.request = request;
-            tab.title = item.title || partyState.title || 'Тайтл';
-            playerRequest = null;
-            resetChronology();
-            seasonLinkToken += 1;
-            state.playerTitle = '';
+        // Комната управляет только своей вкладкой. Остальные вкладки
+        // (в том числе открытые до создания комнаты) не трогаем.
+        const bound = partyTab();
+        if (bound) {
+            bound.request = request;
+            bound.title = item.title || partyState.title || 'Тайтл';
 
-            try {
-                history.replaceState(null, '', watchHash(sourceId, detailUrl));
-            } catch (error) {
-                /* noop */
+            if (state.activeTabId === bound.id) {
+                playerRequest = null;
+                resetChronology();
+                seasonLinkToken += 1;
+                state.playerTitle = '';
+
+                try {
+                    history.replaceState(null, '', watchHash(sourceId, detailUrl));
+                } catch (error) {
+                    /* noop */
+                }
+
+                activateTab(bound.id);
+            } else {
+                renderWindowTabs();
+                saveTabs();
             }
 
-            activateTab(tab.id);
             return true;
         }
 
@@ -4822,6 +5007,7 @@
             request: request
         };
         state.tabs.push(nextTab);
+        bindPartyTab(nextTab.id);
 
         try {
             history.replaceState(null, '', watchHash(sourceId, detailUrl));
@@ -4844,6 +5030,12 @@
         }
 
         openSharedTitle(shared);
+
+        // Гость привязывает комнату к вкладке, в которой открылся тайтл.
+        if (shared.partyHost) {
+            bindPartyTab(state.activeTabId);
+        }
+
         return true;
     }
 
@@ -4890,6 +5082,41 @@
     /* ------------------------- События UI ------------------------- */
 
     function bindUi() {
+        el.grid.addEventListener('mousedown', (event) => {
+            if (event.button === 1) {
+                event.preventDefault();
+            }
+        });
+
+        // Средняя кнопка мыши: открыть тайтл в новой вкладке, не переключая фокус.
+        el.grid.addEventListener('auxclick', (event) => {
+            if (event.button !== 1) {
+                return;
+            }
+
+            const target = event.target.closest('[data-action="open"]');
+            if (!target || !el.grid.contains(target)) {
+                return;
+            }
+
+            event.preventDefault();
+
+            let url = target.getAttribute('data-url');
+            let sourceId = target.getAttribute('data-source') || 'animevost';
+            if (!target.classList.contains('src') && target.getAttribute('data-explicit') !== '1') {
+                const item = findItem(url);
+                const saved = savedSourceFor(item);
+                if (saved) {
+                    sourceId = saved.sourceId;
+                    url = saved.url;
+                }
+            }
+
+            if (url) {
+                showPlayer(sourceId, url, { background: true });
+            }
+        });
+
         el.grid.addEventListener('click', (event) => {
             const bookmarkButton = event.target.closest('[data-action="bookmark"]');
             if (bookmarkButton) {
@@ -5054,7 +5281,8 @@
                         sourceId,
                         url,
                         target.getAttribute('data-season'),
-                        target.getAttribute('data-episode')
+                        target.getAttribute('data-episode'),
+                        target.getAttribute('data-chrono-id')
                     );
                 }
             });
@@ -5775,6 +6003,16 @@
                 renderGrid();
                 updateMeta();
                 updateProgress();
+            }
+
+            if (chronologyRequest) {
+                clearTimeout(chronologyRetryTimer);
+                const request = chronologyRequest;
+                chronologyRetryTimer = setTimeout(() => {
+                    if (chronologyRequest === request) {
+                        loadChronology(request, true).catch(() => {});
+                    }
+                }, 400);
             }
         });
 

@@ -31,6 +31,34 @@
         'wss://broker.emqx.io:8084/mqtt',
         'wss://test.mosquitto.org:8081/mqtt'
     ];
+    const ROUTE_KEY = 'animeagg.party.route.v1';
+    let brokerOrder = BROKERS.slice();
+
+    /// Последний удачный брокер пробуем первым, остальные — как резерв.
+    function resetBrokerOrder() {
+        let preferred = '';
+        try {
+            preferred = localStorage.getItem(ROUTE_KEY) || '';
+        } catch (error) {
+            preferred = '';
+        }
+
+        brokerOrder = preferred && BROKERS.indexOf(preferred) >= 0
+            ? [preferred].concat(BROKERS.filter((url) => url !== preferred))
+            : BROKERS.slice();
+    }
+
+    function rememberBroker(url) {
+        if (!url || BROKERS.indexOf(url) < 0) {
+            return;
+        }
+
+        try {
+            localStorage.setItem(ROUTE_KEY, url);
+        } catch (error) {
+            /* noop */
+        }
+    }
     const TOPIC_PREFIX = 'animeagg/party/v1/';
     const HEARTBEAT_MS = 5000;
     const CONNECT_TIMEOUT_MS = 20000;
@@ -362,6 +390,11 @@
         return window.PlayerView && typeof window.PlayerView.getPartyState === 'function'
             ? window.PlayerView.getPartyState()
             : null;
+    }
+
+    /// Управление комнатой действует только в её вкладке.
+    function partyScopeActive() {
+        return !window.AppPartyIsCurrentTab || window.AppPartyIsCurrentTab();
     }
 
     function setStatus(content) {
@@ -872,7 +905,7 @@
             window.AppPartyOpen(state);
         }
 
-        if (window.PlayerView && window.PlayerView.applyPartyState) {
+        if (state && partyScopeActive() && window.PlayerView && window.PlayerView.applyPartyState) {
             window.PlayerView.applyPartyState(state);
         }
     }
@@ -886,6 +919,10 @@
     }
 
     function sendStateToPeer(entry) {
+        if (!partyScopeActive()) {
+            return;
+        }
+
         const state = cleanState(playerState());
         if (!state || !entry) {
             return;
@@ -1055,7 +1092,7 @@
         if (message.t === 'control') {
             const control = cleanControl(message.c);
             if (control) {
-                if (window.PlayerView && window.PlayerView.applyPartyControl) {
+                if (partyScopeActive() && window.PlayerView && window.PlayerView.applyPartyControl) {
                     window.PlayerView.applyPartyControl(control);
                 }
 
@@ -1206,7 +1243,7 @@
 
         if (message.t === 'control') {
             const control = cleanControl(message.c);
-            if (control && window.PlayerView && window.PlayerView.applyPartyControl) {
+            if (control && partyScopeActive() && window.PlayerView && window.PlayerView.applyPartyControl) {
                 window.PlayerView.applyPartyControl(control);
             }
         }
@@ -1223,7 +1260,7 @@
 
             const nonce = randomToken(12);
             let proof = '';
-            partyLog('join.attempt', { broker: BROKERS[brokerIndex], ntfy: ntfyActive });
+            partyLog('join.attempt', { broker: brokerOrder[brokerIndex], ntfy: ntfyActive });
             try {
                 proof = await hmac(roomSecret, 'join|' + myId + '|' + nonce);
             } catch (error) {
@@ -1520,7 +1557,7 @@
             if (payload.op === 'control') {
                 const control = cleanControl(payload.c);
                 if (control) {
-                    if (window.PlayerView && window.PlayerView.applyPartyControl) {
+                    if (partyScopeActive() && window.PlayerView && window.PlayerView.applyPartyControl) {
                         window.PlayerView.applyPartyControl(control);
                     }
                     sendData({ t: 'control', app: APP_ID, c: control, from: myId }, from);
@@ -1579,7 +1616,7 @@
 
         if (payload.op === 'control') {
             const control = cleanControl(payload.c);
-            if (control && window.PlayerView && window.PlayerView.applyPartyControl) {
+            if (control && partyScopeActive() && window.PlayerView && window.PlayerView.applyPartyControl) {
                 window.PlayerView.applyPartyControl(control);
             }
         }
@@ -1904,27 +1941,28 @@
         }
 
         stopJoinRetry();
-        const current = clients.get(BROKERS[brokerIndex]);
+        const current = clients.get(brokerOrder[brokerIndex]);
         if (current) {
             try {
                 current.end(true);
             } catch (error) {
                 /* noop */
             }
-            clients.delete(BROKERS[brokerIndex]);
+            clients.delete(brokerOrder[brokerIndex]);
         }
 
         brokerIndex += 1;
-        partyLog('broker.next', { index: brokerIndex, total: BROKERS.length });
-        if (brokerIndex >= BROKERS.length) {
+        partyLog('broker.next', { index: brokerIndex, total: brokerOrder.length });
+        if (brokerIndex >= brokerOrder.length) {
             startNtfy();
             startJoinRetry();
             return;
         }
 
         try {
-            const instance = await connectSignal(roomId, BROKERS[brokerIndex]);
-            attachSignal(BROKERS[brokerIndex], instance);
+            const instance = await connectSignal(roomId, brokerOrder[brokerIndex]);
+            attachSignal(brokerOrder[brokerIndex], instance);
+            rememberBroker(brokerOrder[brokerIndex]);
             startJoinRetry();
         } catch (error) {
             tryNextBroker();
@@ -1932,14 +1970,15 @@
     }
 
     async function connectGuestBroker() {
-        if (brokerIndex >= BROKERS.length) {
+        if (brokerIndex >= brokerOrder.length) {
             startNtfy();
             return true;
         }
 
         try {
-            const instance = await connectSignal(roomId, BROKERS[brokerIndex]);
-            attachSignal(BROKERS[brokerIndex], instance);
+            const instance = await connectSignal(roomId, brokerOrder[brokerIndex]);
+            attachSignal(brokerOrder[brokerIndex], instance);
+            rememberBroker(brokerOrder[brokerIndex]);
             return true;
         } catch (error) {
             brokerIndex += 1;
@@ -1956,6 +1995,12 @@
         }
 
         leave(true);
+
+        if (window.AppPartyBindCurrentTab) {
+            window.AppPartyBindCurrentTab();
+        }
+
+        resetBrokerOrder();
 
         if (!window.PartyTransportAvailable()) {
             setStatus('Не загружены модули P2P (MQTT/WebRTC).');
@@ -1997,11 +2042,12 @@
         brokerIndex = 0;
         let connected = false;
 
-        for (let index = 0; index < BROKERS.length; index += 1) {
+        for (let index = 0; index < brokerOrder.length; index += 1) {
             try {
-                const instance = await connectSignal(roomId, BROKERS[index]);
+                const instance = await connectSignal(roomId, brokerOrder[index]);
                 brokerIndex = index;
-                attachSignal(BROKERS[index], instance);
+                attachSignal(brokerOrder[index], instance);
+                rememberBroker(brokerOrder[index]);
                 connected = true;
                 break;
             } catch (error) {
@@ -2012,7 +2058,7 @@
         startNtfy();
 
         // Остальные брокеры — резерв для гостей с другим сетевым доступом.
-        BROKERS.forEach((url, index) => {
+        brokerOrder.forEach((url) => {
             if (clients.has(url)) {
                 return;
             }
@@ -2067,6 +2113,7 @@
         }
 
         leave(true);
+        resetBrokerOrder();
 
         if (!window.PartyTransportAvailable()) {
             setStatus('Не загружены модули P2P (MQTT/WebRTC).');
@@ -2142,6 +2189,10 @@
         link = '';
         seen = new Set();
 
+        if (window.AppPartyBindTab) {
+            window.AppPartyBindTab('');
+        }
+
         setBadge('');
         updateLink('');
 
@@ -2155,7 +2206,7 @@
     }
 
     function sendState() {
-        if (!active) {
+        if (!active || !partyScopeActive()) {
             return;
         }
 
@@ -2176,7 +2227,7 @@
     }
 
     function sendControl(control) {
-        if (!active) {
+        if (!active || !partyScopeActive()) {
             return;
         }
 
